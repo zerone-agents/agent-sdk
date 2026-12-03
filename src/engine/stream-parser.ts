@@ -23,7 +23,7 @@ import { normalizeToolInput } from '../utils/tool-input.js'
 export class StreamAccumulator {
   private content: NormalizedResponseBlock[] = []
   private currentBlock: NormalizedResponseBlock | null = null
-  private toolUses = new Map<number, { id: string; name: string; input: string }>()
+  private toolUses = new Map<number, { id: string; name: string; input: string; thoughtSignature?: string }>()
 
   /**
    * Process a single stream chunk, merging its delta into the accumulated parts.
@@ -59,6 +59,9 @@ export class StreamAccumulator {
       }
       if (chunk.input !== undefined && chunk.input !== '') {
         toolUse.input += chunk.input
+      }
+      if (chunk.thought_signature !== undefined) {
+        toolUse.thoughtSignature = chunk.thought_signature
       }
       this.toolUses.set(chunk.index, toolUse)
     }
@@ -98,6 +101,9 @@ export class StreamAccumulator {
           id,
           name: toolUse.name,
           input,
+          ...(toolUse.thoughtSignature !== undefined
+            ? { thought_signature: toolUse.thoughtSignature }
+            : {}),
         })
       }
     }

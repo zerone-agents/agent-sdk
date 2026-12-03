@@ -101,6 +101,11 @@ interface OpenAIToolCall {
     name: string
     arguments: string
   }
+  extra_content?: {
+    google?: {
+      thought_signature?: string
+    }
+  }
 }
 
 interface OpenAITool {
@@ -173,6 +178,10 @@ function applyOpenAIReasoning(
 ): void {
   if (!effort) return
   body.reasoning_effort = t?.type === 'disabled' ? 'none' : effort
+}
+
+function thoughtSignatureField(signature: string | undefined): Pick<StreamChunk, 'thought_signature'> {
+  return signature === undefined ? {} : { thought_signature: signature }
 }
 
 /**
@@ -366,7 +375,7 @@ export class OpenAIProvider implements LLMProvider {
     }
 
     let currentBlockIndex = -1
-    const toolCalls: Map<number, { id: string; name: string; arguments: string }> = new Map()
+    const toolCalls: Map<number, { id: string; name: string; arguments: string; thoughtSignature?: string }> = new Map()
     const yieldedToolCallIndices: Set<number> = new Set()
     const completedToolCallIndices: Set<number> = new Set()
     const parseWarnings: string[] = imageFallback
@@ -444,6 +453,11 @@ export class OpenAIProvider implements LLMProvider {
               call.id = tc.id
             }
 
+            const thoughtSignature = tc.extra_content?.google?.thought_signature
+            if (typeof thoughtSignature === 'string') {
+              call.thoughtSignature = thoughtSignature
+            }
+
             if (tc.function?.name) {
               call.name += tc.function.name
 
@@ -454,6 +468,7 @@ export class OpenAIProvider implements LLMProvider {
                   id: call.id,
                   name: call.name,
                   input: '',
+                  ...thoughtSignatureField(call.thoughtSignature),
                 }
                 yieldedToolCallIndices.add(index)
               }
@@ -474,6 +489,7 @@ export class OpenAIProvider implements LLMProvider {
                 id: call.id,
                 name: call.name,
                 input: call.arguments,
+                ...thoughtSignatureField(call.thoughtSignature),
               }
               completedToolCallIndices.add(index)
             }
@@ -489,6 +505,7 @@ export class OpenAIProvider implements LLMProvider {
             id: call.id,
             name: call.name,
             input: call.arguments,
+            ...thoughtSignatureField(call.thoughtSignature),
           }
           completedToolCallIndices.add(index)
         }
@@ -504,6 +521,7 @@ export class OpenAIProvider implements LLMProvider {
           id: call.id,
           name: call.name,
           input: call.arguments,
+          ...thoughtSignatureField(call.thoughtSignature),
         }
       }
     }
@@ -712,7 +730,7 @@ export class OpenAIProvider implements LLMProvider {
       } else if (block.type === 'thinking') {
         thinkingParts.push((block as any).thinking || '')
       } else if (block.type === 'tool_use') {
-        toolCalls.push({
+        const toolCall: OpenAIToolCall = {
           id: block.id,
           type: 'function',
           function: {
@@ -721,7 +739,13 @@ export class OpenAIProvider implements LLMProvider {
               ? block.input
               : JSON.stringify(block.input),
           },
-        })
+        }
+        if (typeof block.thought_signature === 'string') {
+          toolCall.extra_content = {
+            google: { thought_signature: block.thought_signature },
+          }
+        }
+        toolCalls.push(toolCall)
       }
     }
 
@@ -803,11 +827,13 @@ export class OpenAIProvider implements LLMProvider {
           toolInputErrors.push({ id: tc.id, kind: norm.kind, raw: tc.function.arguments, offset: norm.offset, received: norm.received })
         }
 
+        const thoughtSignature = tc.extra_content?.google?.thought_signature
         content.push({
           type: 'tool_use',
           id: tc.id,
           name: tc.function.name,
           input,
+          ...(typeof thoughtSignature === 'string' ? { thought_signature: thoughtSignature } : {}),
         })
       }
     }
