@@ -92,6 +92,11 @@ interface OpenAIChatMessage {
   reasoning?: string | null
   tool_calls?: OpenAIToolCall[]
   tool_call_id?: string
+  extra_content?: {
+    google?: {
+      thought_signature?: string
+    }
+  }
 }
 
 interface OpenAIToolCall {
@@ -127,6 +132,11 @@ interface OpenAIChatResponse {
       reasoning_content?: string | null
       reasoning?: string | null
       tool_calls?: OpenAIToolCall[]
+      extra_content?: {
+        google?: {
+          thought_signature?: string
+        }
+      }
     }
     finish_reason: 'stop' | 'length' | 'tool_calls' | 'content_filter' | string
   }>
@@ -420,6 +430,15 @@ export class OpenAIProvider implements LLMProvider {
 
         const delta = choice.delta
         if (!delta) continue
+
+        const messageThoughtSignature = delta.extra_content?.google?.thought_signature
+        if (typeof messageThoughtSignature === 'string') {
+          yield {
+            type: 'message_signature',
+            index: -1,
+            message_thought_signature: messageThoughtSignature,
+          }
+        }
 
         const reasoningContent = delta.reasoning_content || delta.reasoning
         if (reasoningContent) {
@@ -728,7 +747,13 @@ export class OpenAIProvider implements LLMProvider {
     result: OpenAIChatMessage[],
   ): void {
     if (typeof msg.content === 'string') {
-      result.push({ role: 'assistant', content: msg.content })
+      const assistantMsg: OpenAIChatMessage = { role: 'assistant', content: msg.content }
+      if (typeof msg.thought_signature === 'string') {
+        assistantMsg.extra_content = {
+          google: { thought_signature: msg.thought_signature },
+        }
+      }
+      result.push(assistantMsg)
       return
     }
 
@@ -761,7 +786,7 @@ export class OpenAIProvider implements LLMProvider {
       }
     }
 
-    if (textParts.length === 0 && toolCalls.length === 0) {
+    if (textParts.length === 0 && toolCalls.length === 0 && typeof msg.thought_signature !== 'string') {
       return
     }
 
@@ -776,6 +801,12 @@ export class OpenAIProvider implements LLMProvider {
 
     if (thinkingParts.length > 0) {
       assistantMsg.reasoning_content = thinkingParts.join('\n')
+    }
+
+    if (typeof msg.thought_signature === 'string') {
+      assistantMsg.extra_content = {
+        google: { thought_signature: msg.thought_signature },
+      }
     }
 
     result.push(assistantMsg)
@@ -857,6 +888,7 @@ export class OpenAIProvider implements LLMProvider {
 
     // Map finish_reason to our normalized stop reasons
     const stopReason = this.mapFinishReason(choice.finish_reason)
+    const messageThoughtSignature = choice.message.extra_content?.google?.thought_signature
 
     return {
       content,
@@ -870,6 +902,9 @@ export class OpenAIProvider implements LLMProvider {
       rawUsage: data.usage,
       // #144: format errors recorded at this non-streaming parse entry point
       ...(toolInputErrors.length > 0 ? { toolInputErrors } : {}),
+      ...(typeof messageThoughtSignature === 'string'
+        ? { thought_signature: messageThoughtSignature }
+        : {}),
     }
   }
 

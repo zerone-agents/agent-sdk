@@ -657,7 +657,17 @@ export class QueryEngine {
       // Add assistant message to conversation (same UUID that will be yielded)
       const assistantUuid = crypto.randomUUID()
       const assistantTimestamp = new Date().toISOString()
-      this.messages.push({ role: 'assistant', content: response.content as any, rawUsage: response.rawUsage, id: assistantUuid, timestamp: assistantTimestamp })
+      const messageThoughtSignature = response.thought_signature !== undefined
+        ? { thought_signature: response.thought_signature }
+        : {}
+      this.messages.push({
+        role: 'assistant',
+        content: response.content as any,
+        rawUsage: response.rawUsage,
+        id: assistantUuid,
+        timestamp: assistantTimestamp,
+        ...messageThoughtSignature,
+      })
 
       // Yield assistant message
       yield {
@@ -667,6 +677,7 @@ export class QueryEngine {
         message: {
           role: 'assistant',
           content: response.content as any,
+          ...messageThoughtSignature,
         },
         usage: toEventUsage(response.usage),
       }

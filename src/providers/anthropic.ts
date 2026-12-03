@@ -33,20 +33,25 @@ function toAnthropicThinking(
 }
 
 /**
- * `thought_signature` is OpenAI/Gemini tool-call metadata, not an Anthropic
- * Messages field. Sessions can cross providers via per-query overrides, so
- * strip it at the Anthropic outbound boundary without mutating normalized
- * history (which may later return to the OpenAI/Gemini provider).
+ * `thought_signature` is OpenAI/Gemini metadata (on assistant messages and
+ * tool calls), not an Anthropic Messages field. Sessions can cross providers
+ * via per-query overrides, so strip it at the Anthropic outbound boundary
+ * without mutating normalized history (which may later return to OpenAI/Gemini).
  */
 function toAnthropicMessages(
   messages: CreateMessageParams['messages'],
 ): Anthropic.MessageParam[] {
   return messages.map((message) => {
+    const sanitizedMessage = { ...message } as Anthropic.MessageParam & {
+      thought_signature?: string
+    }
+    delete sanitizedMessage.thought_signature
+
     if (typeof message.content === 'string') {
-      return { ...message } as Anthropic.MessageParam
+      return sanitizedMessage
     }
     return {
-      ...message,
+      ...sanitizedMessage,
       content: message.content.map((block) => {
         if (block.type !== 'tool_use') return block
         const sanitized = { ...block }

@@ -79,6 +79,24 @@ function capturedAssistantToolUse(): Record<string, unknown> {
   return content.find((block) => block.type === 'tool_use')!
 }
 
+function capturedAssistantMessage(): Record<string, unknown> {
+  const messages = (capturedParams as {
+    messages: Array<{ role: string; content: unknown }>
+  }).messages
+  return messages.find((message) => message.role === 'assistant')!
+}
+
+function messageSignatureHistory(): NormalizedMessageParam[] {
+  return [
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'First answer.' }],
+      thought_signature: SIGNATURE,
+    },
+    { role: 'user', content: 'Follow-up question.' },
+  ]
+}
+
 afterEach(() => vi.unstubAllGlobals())
 
 describe('AnthropicProvider strips OpenAI/Gemini thought signatures (issue #178)', () => {
@@ -125,5 +143,39 @@ describe('AnthropicProvider strips OpenAI/Gemini thought signatures (issue #178)
     expect(history[0].content).toEqual([
       expect.objectContaining({ thought_signature: SIGNATURE }),
     ])
+  })
+
+  it('strips message-level thought_signature in non-streaming cross-provider history', async () => {
+    const history = messageSignatureHistory()
+    mockCreateImpl = Promise.resolve({
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+      usage: {},
+    })
+    const { AnthropicProvider } = await import('./anthropic.js')
+    const provider = new AnthropicProvider({ apiKey: 'test' })
+
+    await provider.createMessage(makeParams(history))
+
+    expect(capturedAssistantMessage()).not.toHaveProperty('thought_signature')
+    expect(history[0].thought_signature).toBe(SIGNATURE)
+  })
+
+  it('strips message-level thought_signature in streaming cross-provider history', async () => {
+    const history = messageSignatureHistory()
+    mockCreateImpl = {
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'message_start', message: { usage: { input_tokens: 1 } } }
+      },
+    }
+    const { AnthropicProvider } = await import('./anthropic.js')
+    const provider = new AnthropicProvider({ apiKey: 'test' })
+
+    for await (const _ of provider.createMessageStream!(makeParams(history))) {
+      // drain to trigger the request
+    }
+
+    expect(capturedAssistantMessage()).not.toHaveProperty('thought_signature')
+    expect(history[0].thought_signature).toBe(SIGNATURE)
   })
 })

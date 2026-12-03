@@ -181,6 +181,53 @@ describe('QueryEngine error result', () => {
     expect(result.subtype).toBe('success')
     expect(result.truncated).toBeUndefined()
   })
+
+  it('persists a non-streaming assistant-message thought signature in history and events', async () => {
+    const provider: LLMProvider = {
+      apiType: 'openai-completions',
+      async createMessage(): Promise<CreateMessageResponse> {
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+          thought_signature: 'message-signature-fixture',
+        }
+      },
+      async *createMessageStream(): AsyncGenerator<StreamChunk> {
+        throw new Error('not used')
+      },
+    }
+    const engine = new QueryEngine(makeConfig(provider, [], { includePartialMessages: false }))
+
+    const msgs = await run(engine)
+    const assistant = msgs.find((m) => m.type === 'assistant') as SDKAssistantMessage
+    const history = engine.getMessages().find((m) => m.role === 'assistant')
+
+    expect(assistant.message.thought_signature).toBe('message-signature-fixture')
+    expect(history?.thought_signature).toBe('message-signature-fixture')
+  })
+
+  it('persists a streamed assistant-message thought signature in history and events', async () => {
+    const provider: LLMProvider = {
+      apiType: 'openai-completions',
+      async createMessage() {
+        throw new Error('not used')
+      },
+      async *createMessageStream(): AsyncGenerator<StreamChunk> {
+        yield { type: 'text', index: 0, delta: 'ok' }
+        yield { type: 'message_signature', index: -1, message_thought_signature: 'message-signature-fixture' }
+        yield { type: 'done', index: -1 }
+      },
+    }
+    const engine = new QueryEngine(makeConfig(provider))
+
+    const msgs = await run(engine)
+    const assistant = msgs.find((m) => m.type === 'assistant') as SDKAssistantMessage
+    const history = engine.getMessages().find((m) => m.role === 'assistant')
+
+    expect(assistant.message.thought_signature).toBe('message-signature-fixture')
+    expect(history?.thought_signature).toBe('message-signature-fixture')
+  })
 })
 
 describe('QueryEngine tool_result streaming', () => {

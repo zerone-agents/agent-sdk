@@ -36,6 +36,8 @@ export interface CreateMessageParams {
 export interface NormalizedMessageParam {
   role: 'user' | 'assistant'
   content: string | NormalizedContentBlock[]
+  /** Opaque Gemini thought signature carried by the assistant message itself. */
+  thought_signature?: string
   rawUsage?: any
   /** Stable identifier for this message in session transcripts. */
   id?: string
@@ -85,6 +87,8 @@ export interface CreateMessageResponse {
   }
   rawUsage?: any
   warnings?: string[]
+  /** Opaque Gemini thought signature carried by the assistant message itself. */
+  thought_signature?: string
   /**
    * #144: tool-call argument format errors recorded at the parse entry point
    * (unrecoverable inputs are left as {} on the block so the transcript stays
@@ -100,7 +104,7 @@ export type NormalizedResponseBlock =
   | { type: 'thinking'; thinking: string }
 
 export interface StreamChunk {
-  type: 'text' | 'thinking' | 'tool_use' | 'usage' | 'done'
+  type: 'text' | 'thinking' | 'tool_use' | 'usage' | 'done' | 'message_signature'
   index: number
   id?: string
   delta?: string
@@ -108,6 +112,8 @@ export interface StreamChunk {
   input?: string
   /** Opaque Gemini thought signature carried by this tool call. */
   thought_signature?: string
+  /** Opaque Gemini thought signature carried by the assistant message itself. */
+  message_thought_signature?: string
   warnings?: string[]
   usage?: {
     input_tokens: number
