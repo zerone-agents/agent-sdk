@@ -201,6 +201,22 @@ describe('StreamAccumulator', () => {
   })
 
   describe('reset', () => {
+    it('clears a previous assistant-message thought signature', () => {
+      const acc = new StreamAccumulator()
+      acc.addChunk({
+        type: 'message_signature',
+        index: -1,
+        message_thought_signature: 'previous-message-signature',
+      })
+
+      acc.reset()
+      acc.addChunk(textChunk(0, 'Unsigned next response.'))
+
+      const response = acc.buildResponse()
+      expect(response.content).toEqual([{ type: 'text', text: 'Unsigned next response.' }])
+      expect(response.thought_signature).toBeUndefined()
+    })
+
     it('clears all state', () => {
       const acc = new StreamAccumulator()
       acc.addChunk(textChunk(0, 'Hello'))

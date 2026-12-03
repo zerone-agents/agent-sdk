@@ -132,6 +132,37 @@ describe('OpenAIProvider Gemini assistant-message thought signature (issue #181)
     expect(assistant).not.toHaveProperty('tool_calls')
   })
 
+  it('replays a signature-only SSE response instead of dropping the assistant message', async () => {
+    const frames = [
+      {
+        choices: [{
+          index: 0,
+          delta: { extra_content: { google: { thought_signature: SIGNATURE } } },
+        }],
+      },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      '[DONE]',
+    ]
+    const calls = stubFetch([
+      { body: frames.map((frame) => `data: ${typeof frame === 'string' ? frame : JSON.stringify(frame)}\n\n`).join('') },
+      { json: SUCCESS_JSON },
+    ])
+    const provider = new OpenAIProvider({ apiKey: 'k' })
+
+    const chunks: StreamChunk[] = []
+    for await (const chunk of provider.createMessageStream(makeParams())) chunks.push(chunk)
+    const first = buildResponseFromChunks(chunks)
+    expect(first.content).toEqual([])
+    expect(first.thought_signature).toBe(SIGNATURE)
+
+    await provider.createMessage(makeParams({ messages: nextTurnHistory(first) }))
+
+    const assistant = assistantMessage(calls[1])
+    expect(assistant.content).toBeNull()
+    expect(assistant.extra_content).toEqual({ google: { thought_signature: SIGNATURE } })
+    expect(assistant).not.toHaveProperty('tool_calls')
+  })
+
   it('does not invent a signature for an unsigned assistant message', async () => {
     const calls = stubFetch([
       {

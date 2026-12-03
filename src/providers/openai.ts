@@ -786,7 +786,7 @@ export class OpenAIProvider implements LLMProvider {
       }
     }
 
-    if (textParts.length === 0 && toolCalls.length === 0) {
+    if (textParts.length === 0 && toolCalls.length === 0 && typeof msg.thought_signature !== 'string') {
       return
     }
 

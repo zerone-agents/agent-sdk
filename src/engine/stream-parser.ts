@@ -140,6 +140,7 @@ export class StreamAccumulator {
     this.content = []
     this.currentBlock = null
     this.toolUses.clear()
+    this.messageThoughtSignature = undefined
   }
 }
 
