@@ -32,6 +32,31 @@ function toAnthropicThinking(
   return undefined
 }
 
+/**
+ * `thought_signature` is OpenAI/Gemini tool-call metadata, not an Anthropic
+ * Messages field. Sessions can cross providers via per-query overrides, so
+ * strip it at the Anthropic outbound boundary without mutating normalized
+ * history (which may later return to the OpenAI/Gemini provider).
+ */
+function toAnthropicMessages(
+  messages: CreateMessageParams['messages'],
+): Anthropic.MessageParam[] {
+  return messages.map((message) => {
+    if (typeof message.content === 'string') {
+      return { ...message } as Anthropic.MessageParam
+    }
+    return {
+      ...message,
+      content: message.content.map((block) => {
+        if (block.type !== 'tool_use') return block
+        const sanitized = { ...block }
+        delete sanitized.thought_signature
+        return sanitized
+      }),
+    } as Anthropic.MessageParam
+  })
+}
+
 export class AnthropicProvider implements LLMProvider {
   readonly apiType = 'anthropic-messages' as const
   private client: Anthropic
@@ -97,7 +122,7 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   async createMessage(params: CreateMessageParams): Promise<CreateMessageResponse> {
-    const messages = params.messages as Anthropic.MessageParam[]
+    const messages = toAnthropicMessages(params.messages)
     this.ensureToolCallResponses(messages)
 
     const requestParams: Anthropic.MessageCreateParamsNonStreaming = {
@@ -143,7 +168,7 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   async *createMessageStream(params: CreateMessageParams): AsyncGenerator<StreamChunk> {
-    const messages = params.messages as Anthropic.MessageParam[]
+    const messages = toAnthropicMessages(params.messages)
     this.ensureToolCallResponses(messages)
 
     const requestParams: Anthropic.MessageCreateParamsStreaming = {

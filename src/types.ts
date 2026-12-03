@@ -9,7 +9,7 @@ import type { ToolServices } from './tools/services.js'
 export type ContentBlockParam =
   | { type: 'text'; text: string }
   | { type: 'image'; source: any }
-  | { type: 'tool_use'; id: string; name: string; input: any }
+  | { type: 'tool_use'; id: string; name: string; input: any; thought_signature?: string }
   | { type: 'tool_result'; tool_use_id: string; content: string | any[]; is_error?: boolean }
 
 /**
@@ -20,7 +20,7 @@ export type AgentInput = string | ContentBlockParam[]
 
 export type ContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'tool_use'; id: string; name: string; input: any }
+  | { type: 'tool_use'; id: string; name: string; input: any; thought_signature?: string }
   | { type: 'thinking'; thinking: string }
 
 // --------------------------------------------------------------------------
