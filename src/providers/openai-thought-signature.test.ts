@@ -197,4 +197,99 @@ describe('OpenAIProvider Gemini thought-signature round trip (issue #178)', () =
     expect(toolCalls![1]).toEqual(SIGNED_TOOL_CALLS[1])
     expect(toolCalls![1]).not.toHaveProperty('extra_content')
   })
+
+  it('emits a signature-only delta immediately so caller abort keeps it in partial history', async () => {
+    // A gateway may send the signature after the finish frame. The final
+    // tool_use chunk then has the full input but no signature yet; if the
+    // caller aborts before the provider's post-loop flush, only an immediately
+    // emitted signature update can preserve it in the accumulated history.
+    const frames = [
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'fixture-first',
+              type: 'function',
+              function: { name: 'first_tool', arguments: '{"value":1}' },
+            }],
+          },
+        }],
+      },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              extra_content: { google: { thought_signature: SIGNATURE } },
+            }],
+          },
+        }],
+      },
+      '[DONE]',
+    ]
+    stubFetch([{
+      body: frames.map((frame) => `data: ${typeof frame === 'string' ? frame : JSON.stringify(frame)}\n\n`).join(''),
+    }])
+    const controller = new AbortController()
+    const provider = new OpenAIProvider({ apiKey: 'k' })
+    const chunks: StreamChunk[] = []
+
+    for await (const chunk of provider.createMessageStream(makeParams({ signal: controller.signal }))) {
+      chunks.push(chunk)
+      if (chunk.type === 'tool_use' && chunk.thought_signature === SIGNATURE) {
+        controller.abort()
+        break
+      }
+    }
+
+    const partial = buildResponseFromChunks(chunks)
+    expect(partial.content).toEqual([{
+      type: 'tool_use',
+      id: 'fixture-first',
+      name: 'first_tool',
+      input: { value: 1 },
+      thought_signature: SIGNATURE,
+    }])
+    expect(chunks.some((chunk) => chunk.type === 'done')).toBe(false)
+  })
+
+  it('keeps name and signature on the first chunk when they arrive in the same delta', async () => {
+    const frames = [
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'fixture-first',
+              type: 'function',
+              function: { name: 'first_tool', arguments: '{"value":1}' },
+              extra_content: { google: { thought_signature: SIGNATURE } },
+            }],
+          },
+        }],
+      },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+      '[DONE]',
+    ]
+    stubFetch([{
+      body: frames.map((frame) => `data: ${typeof frame === 'string' ? frame : JSON.stringify(frame)}\n\n`).join(''),
+    }])
+    const provider = new OpenAIProvider({ apiKey: 'k' })
+    const chunks: StreamChunk[] = []
+    for await (const chunk of provider.createMessageStream(makeParams())) chunks.push(chunk)
+
+    const toolChunks = chunks.filter((chunk) => chunk.type === 'tool_use')
+    expect(toolChunks[0]).toMatchObject({
+      index: 0,
+      id: 'fixture-first',
+      name: 'first_tool',
+      thought_signature: SIGNATURE,
+    })
+    expect(toolChunks.some((chunk) => chunk.type === 'tool_use' && !chunk.name)).toBe(false)
+  })
 })

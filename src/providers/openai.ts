@@ -452,30 +452,42 @@ export class OpenAIProvider implements LLMProvider {
             if (tc.id) {
               call.id = tc.id
             }
+            if (tc.function?.name) {
+              call.name += tc.function.name
+            }
+            if (tc.function?.arguments) {
+              call.arguments += tc.function.arguments
+            }
 
             const thoughtSignature = tc.extra_content?.google?.thought_signature
-            if (typeof thoughtSignature === 'string') {
+            const signatureArrived = typeof thoughtSignature === 'string'
+            if (signatureArrived) {
               call.thoughtSignature = thoughtSignature
             }
 
-            if (tc.function?.name) {
-              call.name += tc.function.name
-
-              if (!yieldedToolCallIndices.has(index)) {
-                yield {
-                  type: 'tool_use',
-                  index,
-                  id: call.id,
-                  name: call.name,
-                  input: '',
-                  ...thoughtSignatureField(call.thoughtSignature),
-                }
-                yieldedToolCallIndices.add(index)
+            if (!yieldedToolCallIndices.has(index) && call.name) {
+              yield {
+                type: 'tool_use',
+                index,
+                id: call.id,
+                name: call.name,
+                input: '',
+                ...thoughtSignatureField(call.thoughtSignature),
               }
-            }
-
-            if (tc.function?.arguments) {
-              call.arguments += tc.function.arguments
+              yieldedToolCallIndices.add(index)
+            } else if (signatureArrived && call.name) {
+              // Emit signature-only updates immediately. If the caller aborts
+              // before the provider's post-loop flush, the engine has still
+              // consumed the signature and can persist it with the partial
+              // tool_use history. The accumulator merges by index, so this
+              // does not duplicate tool execution.
+              yield {
+                type: 'tool_use',
+                index,
+                id: call.id,
+                name: call.name,
+                ...thoughtSignatureField(thoughtSignature),
+              }
             }
           }
         }
