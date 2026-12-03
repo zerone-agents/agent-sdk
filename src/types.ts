@@ -46,6 +46,8 @@ export interface AssistantMessage {
   message: {
     role: 'assistant'
     content: ContentBlock[]
+    /** Opaque Gemini thought signature carried by this assistant message. */
+    thought_signature?: string
   }
   uuid: string
   timestamp: string
@@ -95,6 +97,8 @@ export interface SDKAssistantMessage {
   message: {
     role: 'assistant'
     content: ContentBlock[]
+    /** Opaque Gemini thought signature carried by this assistant message. */
+    thought_signature?: string
   }
   parent_tool_use_id?: string | null
   usage?: TokenUsage

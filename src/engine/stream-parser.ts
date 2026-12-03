@@ -24,12 +24,20 @@ export class StreamAccumulator {
   private content: NormalizedResponseBlock[] = []
   private currentBlock: NormalizedResponseBlock | null = null
   private toolUses = new Map<number, { id: string; name: string; input: string; thoughtSignature?: string }>()
+  private messageThoughtSignature?: string
 
   /**
    * Process a single stream chunk, merging its delta into the accumulated parts.
    */
   addChunk(chunk: StreamChunk): void {
     if (chunk.type === 'done') return
+
+    if (chunk.type === 'message_signature') {
+      if (chunk.message_thought_signature !== undefined) {
+        this.messageThoughtSignature = chunk.message_thought_signature
+      }
+      return
+    }
 
     if (chunk.type === 'text') {
       if (!this.currentBlock || this.currentBlock.type !== 'text') {
@@ -116,6 +124,9 @@ export class StreamAccumulator {
       stopReason: hasToolUse ? 'tool_use' : 'end_turn',
       usage: { input_tokens: 0, output_tokens: 0, totalInputTokens: 0 },
       ...(toolInputErrors.length > 0 ? { toolInputErrors } : {}),
+      ...(this.messageThoughtSignature !== undefined
+        ? { thought_signature: this.messageThoughtSignature }
+        : {}),
     }
   }
 

@@ -31,6 +31,25 @@ describe('normalizeMessagesForAPI metadata stripping (issue #54)', () => {
     }
   })
 
+  it('preserves assistant thought_signature while stripping internal metadata', () => {
+    const messages = [{
+      role: 'assistant',
+      content: [{ type: 'text', text: 'answer' }],
+      thought_signature: 'message-signature-fixture',
+      id: 'a1',
+      timestamp: '2026-12-03T00:00:00.000Z',
+      rawUsage: { x: 1 },
+    }] as any[]
+
+    const normalized = normalizeMessagesForAPI(messages)
+
+    expect(normalized).toEqual([{
+      role: 'assistant',
+      content: [{ type: 'text', text: 'answer' }],
+      thought_signature: 'message-signature-fixture',
+    }])
+  })
+
   it('strips metadata from same-role merged messages (merge path)', () => {
     const messages = [
       { role: 'user', content: 'first', id: 'u1', timestamp: '2026-08-26T00:00:00.000Z' },

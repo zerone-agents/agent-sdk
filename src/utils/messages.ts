@@ -50,13 +50,13 @@ export function createAssistantMessage(
 
 /**
  * Normalize messages for the LLM API.
- * Ensures proper message format, strips internal metadata,
- * and fixes tool result pairing.
+ * Ensures proper message format, strips internal metadata, preserves the
+ * provider-seam assistant thought signature, and fixes tool result pairing.
  */
 export function normalizeMessagesForAPI(
-  messages: Array<{ role: string; content: any }>,
-): Array<{ role: string; content: any }> {
-  const normalized: Array<{ role: string; content: any }> = []
+  messages: Array<{ role: string; content: any; thought_signature?: string }>,
+): Array<{ role: string; content: any; thought_signature?: string }> {
+  const normalized: Array<{ role: string; content: any; thought_signature?: string }> = []
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
@@ -83,7 +83,13 @@ export function normalizeMessagesForAPI(
       }
     }
 
-    normalized.push({ role: msg.role, content: msg.content })
+    normalized.push({
+      role: msg.role,
+      content: msg.content,
+      ...(msg.role === 'assistant' && typeof msg.thought_signature === 'string'
+        ? { thought_signature: msg.thought_signature }
+        : {}),
+    })
   }
 
   // Ensure tool results are properly paired with tool_use
