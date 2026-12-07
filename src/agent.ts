@@ -673,14 +673,17 @@ export class Agent {
             if (typeof name === 'string') registry.activatedTools.add(name)
           }
         }
-        return  // v4-only resume (v3 retired, issue #131 P3)
+      } else {
+        // v3 retired (issue #131 P3): resume requires the v4 store — a silent
+        // fresh session would leave the host's session mapping pointing at a
+        // session that never resumes its history.
+        throw new TypeError('resume requires AgentOptions.store (v4 SessionStore, issue #131)')
       }
-
-      // v3 retired (issue #131 P3): resume requires the v4 store — a silent
-      // fresh session would leave the host's session mapping pointing at a
-      // session that never resumes its history.
-      throw new TypeError('resume requires AgentOptions.store (v4 SessionStore, issue #131)')
     }
+
+    // Common per-Agent initialization must also run after a successful v4
+    // resume: filesystem skills and SnapshotEngine are runtime state, not
+    // session state (issue #184).
 
     // Auto-create SnapshotEngine if file revert is enabled (default: auto-detect git)
     if (!this.cfg.snapshotEngine && this.cfg.enableFileRevert !== false) {
