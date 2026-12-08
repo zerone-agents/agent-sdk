@@ -25,6 +25,8 @@ export interface CompactMessagesOptions {
   /** Queries within the compaction tail that keep FULL tool_result payloads.
    *  Defaults to TOOL_PROTECTED_QUERIES (2). */
   toolProtectedQueries?: number
+  /** Optional context window used to reject auto-compaction with no material benefit. */
+  contextWindow?: number
 }
 
 export interface CompactMessagesResult {
@@ -34,6 +36,10 @@ export interface CompactMessagesResult {
   state: AutoCompactState
   /** Sanitized provider error when compaction failed; see SDKCompactMessage.error. */
   error?: string
+  /** True when compaction was skipped because it could not materially reduce context. */
+  skipped?: boolean
+  /** Sanitized reason for a skipped compaction. */
+  reason?: string
 }
 
 /**
@@ -53,6 +59,7 @@ export async function* compactMessagesStream(
     opts.state,
     opts.protectedQueries ?? PRUNE_PROTECTED_QUERIES,
     opts.toolProtectedQueries ?? TOOL_PROTECTED_QUERIES,
+    opts.contextWindow,
   )
 
   if (result.summary.length === 0) {
@@ -63,6 +70,7 @@ export async function* compactMessagesStream(
       state: result.state,
       // #109: sanitized failure reason from the underlying primitive.
       error: result.error,
+      ...(result.skipped ? { skipped: true, reason: result.reason } : {}),
     }
   }
 
