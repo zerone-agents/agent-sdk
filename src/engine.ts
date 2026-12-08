@@ -35,6 +35,7 @@ import type {
 import {
   estimateCost,
   DEFAULT_MAX_REQUEST_BODY_BYTES,
+  getContextWindowSize,
 } from './utils/tokens.js'
 import { enforceBodySizeLimit } from './utils/body-size.js'
 import { countSessionQueries, truncateToLastNQueries } from './utils/session-queries.js'
@@ -386,12 +387,14 @@ export class QueryEngine {
       // Auto-compact if context is too large. Retention window is host-
       // configurable (issue #122); undefined falls through to the 4/2
       // defaults inside compactStream — omitting config changes nothing.
+      const effectiveContextWindow = this.config.contextWindow
+        ?? getContextWindowSize(this.config.runtime.model)
       if (!this.autoCompactSkipped
-        && shouldAutoCompact(this.compactState, this.config.runtime.model, this.config.contextWindow)) {
+        && shouldAutoCompact(this.compactState, this.config.runtime.model, effectiveContextWindow)) {
         for await (const ev of this.compactStream(
           this.config.autoCompactionProtectedQueries,
           this.config.autoCompactionToolProtectedQueries,
-          this.config.contextWindow,
+          effectiveContextWindow,
         )) {
           if (ev.type === 'compact' && ev.phase === 'end' && ev.skipped) {
             this.autoCompactSkipped = true

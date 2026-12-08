@@ -126,10 +126,14 @@ async function runScenario(
   toolTurns: number,
   largeCalls: number,
   hugeHead = false,
+  explicitContextWindow = true,
 ) {
   const fixture = makeProvider(toolTurns, largeCalls)
   const engine = new QueryEngine(
-    makeConfig(fixture.provider, probeTool, { autoCompactionToolProtectedQueries: toolProtectedQueries }),
+    makeConfig(fixture.provider, probeTool, {
+      autoCompactionToolProtectedQueries: toolProtectedQueries,
+      contextWindow: explicitContextWindow ? 500_000 : undefined,
+    }),
     hugeHead ? { lastInputTokens: 500_000 } : undefined,
   )
   seedQueries(engine, hugeHead)
@@ -149,6 +153,15 @@ async function runScenario(
 describe('auto-compaction benefit guard (issue #187)', () => {
   it('does not repeatedly summarize a protected tail that alone exceeds the threshold', async () => {
     const outcome = await runScenario(1, 4, 41)
+
+    expect(outcome.normalCalls).toBe(5)
+    expect(outcome.summaries).toBeLessThanOrEqual(1)
+    expect(outcome.skipped.length).toBeGreaterThan(0)
+    expect(outcome.result).toMatchObject({ type: 'result', subtype: 'success' })
+  })
+
+  it('uses the model default context window when no override is configured', async () => {
+    const outcome = await runScenario(1, 4, 41, false, false)
 
     expect(outcome.normalCalls).toBe(5)
     expect(outcome.summaries).toBeLessThanOrEqual(1)

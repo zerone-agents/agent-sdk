@@ -25,7 +25,7 @@ export interface CompactMessagesOptions {
   /** Queries within the compaction tail that keep FULL tool_result payloads.
    *  Defaults to TOOL_PROTECTED_QUERIES (2). */
   toolProtectedQueries?: number
-  /** Optional context window used to reject auto-compaction with no material benefit. */
+  /** Optional context window for benefit checks; omitted preserves manual compaction behavior. */
   contextWindow?: number
 }
 

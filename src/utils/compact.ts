@@ -409,6 +409,9 @@ export async function* compactConversationWithProtectedTail(
     lastMsg,
   ], toolProtectedQueries)
 
+  // The engine's auto-compaction path always supplies an effective window
+  // (explicit override or model default). Manual compaction leaves this
+  // undefined and retains its historical behavior.
   const threshold = contextWindow === undefined
     ? undefined
     : getAutoCompactThreshold(model, contextWindow)
