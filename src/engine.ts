@@ -35,6 +35,7 @@ import type {
 import {
   estimateCost,
   DEFAULT_MAX_REQUEST_BODY_BYTES,
+  getContextWindowSize,
 } from './utils/tokens.js'
 import { enforceBodySizeLimit } from './utils/body-size.js'
 import { countSessionQueries, truncateToLastNQueries } from './utils/session-queries.js'
@@ -186,6 +187,8 @@ export class QueryEngine {
   private totalCost = 0
   private turnCount = 0
   private compactState: AutoCompactState
+  /** #187: suppress repeated no-benefit auto-compaction for the rest of this query. */
+  private autoCompactSkipped = false
   private sessionId: string
   private apiTimeMs = 0
   private hookRegistry?: HookRegistry
@@ -267,6 +270,7 @@ export class QueryEngine {
     // throws on non-cloneable values (functions, Proxies) — an honest
     // boundary failure instead of silent content divergence downstream.
     const content = typeof prompt === 'string' ? prompt : structuredClone(prompt)
+    this.autoCompactSkipped = false
 
     // Hook: SessionStart
     await this.executeHooks('SessionStart')
@@ -383,11 +387,18 @@ export class QueryEngine {
       // Auto-compact if context is too large. Retention window is host-
       // configurable (issue #122); undefined falls through to the 4/2
       // defaults inside compactStream — omitting config changes nothing.
-      if (shouldAutoCompact(this.compactState, this.config.runtime.model, this.config.contextWindow)) {
+      const effectiveContextWindow = this.config.contextWindow
+        ?? getContextWindowSize(this.config.runtime.model)
+      if (!this.autoCompactSkipped
+        && shouldAutoCompact(this.compactState, this.config.runtime.model, effectiveContextWindow)) {
         for await (const ev of this.compactStream(
           this.config.autoCompactionProtectedQueries,
           this.config.autoCompactionToolProtectedQueries,
+          effectiveContextWindow,
         )) {
+          if (ev.type === 'compact' && ev.phase === 'end' && ev.skipped) {
+            this.autoCompactSkipped = true
+          }
           yield ev
         }
       }
@@ -609,17 +620,19 @@ export class QueryEngine {
               this.messages as any[],
               this.compactState,
             )
-            // R12/R20/R21：compactConversation 成功即真实压缩——全量压缩产物可仅为
-            // summary pair（长度不减亦须捕获，不能用长度下限漏掉）
-            const compacted = result.compactedMessages as NormalizedMessageParam[]
-            this.preCompactCaptures.push(this.messages)
-            this.messages = compacted
-            this.compactState = result.state
-            // All messages were summarized — nothing to revert to
-            this._compactBoundaryId = undefined
-            turnsRemaining++ // Retry this turn
-            this.turnCount--
-            continue
+            // R12/R20/R21 + #188：只有非空摘要才是成功压缩。失败/空摘要不能
+            // 捕获伪 pre-state，也不能覆盖当前历史后重试。
+            if (result.summary.length > 0) {
+              const compacted = result.compactedMessages as NormalizedMessageParam[]
+              this.preCompactCaptures.push(this.messages)
+              this.messages = compacted
+              this.compactState = result.state
+              // All messages were summarized — nothing to revert to
+              this._compactBoundaryId = undefined
+              turnsRemaining++ // Retry this turn
+              this.turnCount--
+              continue
+            }
           } catch {
             // Can't compact, give up
           }
@@ -882,7 +895,11 @@ export class QueryEngine {
    * so callers can surface progress (e.g. a `/compact` command). This is the
    * same algorithm used by auto-compaction, so behavior is identical.
    */
-  async *compactStream(protectedQueries?: number, toolProtectedQueries?: number): AsyncGenerator<SDKCompactMessage> {
+  async *compactStream(
+    protectedQueries?: number,
+    toolProtectedQueries?: number,
+    contextWindow?: number,
+  ): AsyncGenerator<SDKCompactMessage> {
     await this.executeHooks('PreCompact')
     try {
       const gen = compactMessagesStream({
@@ -892,15 +909,14 @@ export class QueryEngine {
         state: this.compactState,
         protectedQueries,
         toolProtectedQueries,
+        contextWindow,
       })
       while (true) {
         const next = await gen.next()
         if (next.done) {
-          // 评审 R1/R12/R20：实际发生压缩 → 捕获压缩前原文（列表——同 query 多次
-          // 压缩不丢失）。压缩判据：消息减少，或首次压缩标志翻转（全量压缩产物
-          // 可为仅 summary pair——长度不减时同样捕获）
-          if (next.value.messages.length < this.messages.length
-            || (next.value.state.compacted && !this.compactState.compacted)) {
+          // 评审 R1/R12/R20 + #188：以压缩器的明确成功结果为判据。消息数不变
+          // 的摘要替换同样是真实压缩，必须逐次捕获，不能漏掉中间审计事件。
+          if (next.value.compacted) {
             this.preCompactCaptures.push(this.messages)
           }
           this.messages = next.value.messages

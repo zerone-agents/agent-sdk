@@ -216,6 +216,10 @@ export interface SDKCompactMessage {
    * nothing-to-compact, and cancellation.
    */
   error?: string
+  /** True when auto-compaction was skipped because it could not materially reduce context. */
+  skipped?: boolean
+  /** Sanitized, host-displayable reason for a skipped compaction. */
+  reason?: string
 }
 
 /** Status update during long operations. */

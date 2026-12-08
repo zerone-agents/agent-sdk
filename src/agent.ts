@@ -1193,6 +1193,7 @@ export class Agent {
     await this.setupDone
     await this.executeHooks('PreCompact')
     let pre: NormalizedMessageParam[] | undefined
+    let compacted = false
     try {
       const state: AutoCompactState = {
         compacted: false,
@@ -1216,13 +1217,15 @@ export class Agent {
       this.history = result.messages
       this.lastInputTokens = result.state.lastInputTokens
       this.lastOutputTokens = result.state.lastOutputTokens
+      compacted = result.compacted
       await this.executeHooks('PostCompact')
     } catch {
       // Leave history unchanged on failure; skip PostCompact
     }
 
-    // 评审 R1/R12：§4.2 压缩原子提交（仅实际压缩时；post 显式传入——不猜测）
-    if (pre !== undefined && this.history.length < pre.length) {
+    // 评审 R1/R12 + #188：§4.2 压缩原子提交以明确成功结果为判据；等长摘要
+    // 替换同样必须提交，失败/无操作不产生伪 summary 历史。
+    if (pre !== undefined && compacted) {
       await this.commitCompactOperation(pre, this.history)
     }
     await this.persistCheckpoint()

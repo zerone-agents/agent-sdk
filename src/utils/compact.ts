@@ -12,6 +12,9 @@ import type { LLMProvider } from '../providers/types.js'
 import type { NormalizedMessageParam } from '../providers/types.js'
 import type { SDKCompactMessage } from '../types.js'
 import {
+  AUTOCOMPACT_BUFFER_MAX_TOKENS,
+  AUTOCOMPACT_BUFFER_WINDOW_RATIO,
+  estimateMessagesTokens,
   getAutoCompactThreshold,
 } from './tokens.js'
 import { isUserQuery } from './session-queries.js'
@@ -111,6 +114,11 @@ export function shouldAutoCompact(
   return conversationTokens >= threshold
 }
 
+/** Estimate the same post-micro-compaction shape that the provider will receive. */
+function estimateCompactionTokens(messages: NormalizedMessageParam[]): number {
+  return estimateMessagesTokens(microCompactMessages(messages))
+}
+
 /**
  * Compact conversation by summarizing with the LLM.
  *
@@ -163,6 +171,10 @@ export interface CompactResult {
   state: AutoCompactState
   /** Sanitized provider error when compaction failed; see SDKCompactMessage.error. */
   error?: string
+  /** True when compaction was skipped because it could not materially reduce context. */
+  skipped?: boolean
+  /** Sanitized reason for a skipped compaction. */
+  reason?: string
 }
 
 /** #109: cap for the sanitized compaction error string. */
@@ -206,6 +218,10 @@ export async function* compactConversationStream(
   messages: NormalizedMessageParam[],
   state: AutoCompactState,
   debug?: boolean,
+  validateSummary?: (
+    summary: string,
+    compactedMessages: NormalizedMessageParam[],
+  ) => { accepted: boolean; reason?: string },
 ): AsyncGenerator<SDKCompactMessage, CompactResult> {
   yield { type: 'compact', phase: 'start' }
 
@@ -244,10 +260,24 @@ export async function* compactConversationStream(
         .join('\n')
     }
 
+    const compactedMessages = buildCompactedMessages(summary)
+    const decision = validateSummary?.(summary, compactedMessages)
+    if (decision && !decision.accepted) {
+      const reason = decision.reason ?? 'compaction would not materially reduce context'
+      yield { type: 'compact', phase: 'end', summary: '', skipped: true, reason }
+      return {
+        compactedMessages: messages,
+        summary: '',
+        state,
+        skipped: true,
+        reason,
+      }
+    }
+
     yield { type: 'compact', phase: 'end', summary }
 
     return {
-      compactedMessages: buildCompactedMessages(summary),
+      compactedMessages,
       summary,
       state: {
         compacted: true,
@@ -344,12 +374,17 @@ export async function* compactConversationWithProtectedTail(
   state: AutoCompactState,
   protectedQueries: number = PRUNE_PROTECTED_QUERIES,
   toolProtectedQueries: number = TOOL_PROTECTED_QUERIES,
+  contextWindow?: number,
 ): AsyncGenerator<SDKCompactMessage, {
   messages: NormalizedMessageParam[]
   state: AutoCompactState
   summary: string
   /** #109: sanitized failure reason propagated from the primitive. */
   error?: string
+  /** True when compaction was skipped because it could not materially reduce context. */
+  skipped?: boolean
+  /** Sanitized reason for a skipped compaction. */
+  reason?: string
 }> {
   // Nothing meaningful to compact.
   if (messages.length < 2) {
@@ -366,6 +401,50 @@ export async function* compactConversationWithProtectedTail(
   const headMsgs = historyMsgs.slice(0, cutoffIndex)
   const tailMsgs = historyMsgs.slice(cutoffIndex)
 
+  // Success → prune ONLY the recent window [...tail, lastMsg] (the leading
+  // summary pair is excluded so it cannot consume a protected slot; lastMsg IS
+  // included — a pending user query legitimately occupies a slot, spec v4 §4).
+  const prunedRecent = pruneForCompaction([
+    ...tailMsgs,
+    lastMsg,
+  ], toolProtectedQueries)
+
+  // The engine's auto-compaction path always supplies an effective window
+  // (explicit override or model default). Manual compaction leaves this
+  // undefined and retains its historical behavior.
+  const threshold = contextWindow === undefined
+    ? undefined
+    : getAutoCompactThreshold(model, contextWindow)
+  const buffer = contextWindow === undefined
+    ? 0
+    : Math.min(AUTOCOMPACT_BUFFER_MAX_TOKENS, contextWindow / AUTOCOMPACT_BUFFER_WINDOW_RATIO)
+  const beforeTokens = threshold === undefined ? 0 : estimateCompactionTokens(messages)
+  const retainedTokens = threshold === undefined ? 0 : estimateCompactionTokens(prunedRecent)
+
+  // Pre-check (#187): if the retained tail alone is already over budget and
+  // the summarizable head cannot provide material relief, do not spend a
+  // summary request that would immediately trigger the same attempt again.
+  if (threshold !== undefined && retainedTokens >= threshold && beforeTokens - retainedTokens < buffer) {
+    const reason = `Auto-compaction skipped: protected tail retains ~${retainedTokens} tokens (threshold ${threshold}); summarizing the head would not materially reduce context.`
+    yield { type: 'compact', phase: 'start' }
+    yield { type: 'compact', phase: 'end', summary: '', skipped: true, reason }
+    return { messages, state, summary: '', skipped: true, reason }
+  }
+
+  const validateSummary = threshold === undefined
+    ? undefined
+    : (_summary: string, compactedHead: NormalizedMessageParam[]) => {
+        const afterTokens = estimateCompactionTokens([...compactedHead, ...prunedRecent])
+        const reduced = beforeTokens - afterTokens
+        if (reduced <= 0 || (afterTokens >= threshold && reduced < buffer)) {
+          return {
+            accepted: false,
+            reason: `Auto-compaction skipped: summary would not materially reduce context (${beforeTokens} -> ${afterTokens} tokens, threshold ${threshold}).`,
+          }
+        }
+        return { accepted: true }
+      }
+
   // `yield*` delegation (review #47 round 2): cancellation from the public
   // stream propagates through to compactConversationStream and onward to the
   // provider's createMessageStream generator (its finally blocks run).
@@ -374,6 +453,8 @@ export async function* compactConversationWithProtectedTail(
     model,
     headMsgs,
     state,
+    undefined,
+    validateSummary,
   )
 
   // Failure / empty summary → return the caller's array UNCHANGED (identity,
@@ -381,16 +462,14 @@ export async function* compactConversationWithProtectedTail(
   if (result.summary.length === 0) {
     // #109: propagate the sanitized failure reason; undefined when the empty
     // summary came from a successful-but-empty provider response.
-    return { messages, state: result.state, summary: '', error: result.error }
+    return {
+      messages,
+      state: result.state,
+      summary: '',
+      error: result.error,
+      ...(result.skipped ? { skipped: true, reason: result.reason } : {}),
+    }
   }
-
-  // Success → prune ONLY the recent window [...tail, lastMsg] (the leading
-  // summary pair is excluded so it cannot consume a protected slot; lastMsg IS
-  // included — a pending user query legitimately occupies a slot, spec v4 §4).
-  const prunedRecent = pruneForCompaction([
-    ...tailMsgs,
-    lastMsg,
-  ], toolProtectedQueries)
 
   return {
     messages: [
