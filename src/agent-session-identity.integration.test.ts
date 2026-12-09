@@ -54,8 +54,8 @@ function scriptedProvider(replies: ParentReply[]): LLMProvider {
         }
         index++
       }
-      yield { type: 'usage', usage: response.usage }
-      yield { type: 'done', index: -1, stopReason: response.stopReason }
+      yield { type: 'usage', index, usage: response.usage }
+      yield { type: 'done', index: -1 }
     },
   }
 }
