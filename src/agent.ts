@@ -46,7 +46,7 @@ import { CommittedMessageIndex } from './store/index-map.js'
 import { prepareOperation } from './store/prepare.js'
 import { planAndCommitCompact } from './store/compact-commit.js'
 import type { NewRecord, SessionOwnership, PreparedOperation, OperationReceipt } from './store/types.js'
-import { SessionConflictError, SessionNotFoundError, SessionCloseTimeoutError, type CheckpointCompletion } from './store/errors.js'
+import { OwnershipMismatchError, SessionConflictError, SessionNotFoundError, SessionCloseTimeoutError, type CheckpointCompletion } from './store/errors.js'
 import type { SessionMetadata } from './session.js'
 import { SnapshotEngine } from './snapshot/index.js'
 import { isGitAvailable } from './snapshot/git-detector.js'
@@ -648,10 +648,24 @@ export class Agent {
           throw new SessionNotFoundError(this.cfg.resume)
         }
         this.sid = this.cfg.resume
-        // #158: ownership must track the RESUMED session id — the constructor
-        // default (a fresh randomUUID) is stale after resume, and a mid-query
-        // spawn would assert the wrong root.
-        this.v4Ownership = this.cfg.ownership ?? { rootSessionId: this.sid }
+        // #191: persisted ownership is authoritative. Preserve the complete
+        // root/parent/tool-use chain instead of rebuilding a self-root from
+        // the resumed session id; conflicting explicit input fails fast.
+        const persistedOwnership = state.ownership
+        if (this.cfg.ownership) {
+          const explicit = this.cfg.ownership
+          if (
+            explicit.rootSessionId !== persistedOwnership.rootSessionId ||
+            explicit.parentSessionId !== persistedOwnership.parentSessionId ||
+            explicit.parentToolUseId !== persistedOwnership.parentToolUseId
+          ) {
+            throw new OwnershipMismatchError(
+              `session ${this.sid} ownership does not match persisted ownership`,
+            )
+          }
+        }
+        this.v4Ownership = persistedOwnership
+        this.rootSessionId = persistedOwnership.rootSessionId
         // issue #145：register-only/todos-only（branches=[]）resume → 空历史起步——
         // currentBranchId 为空串（非实体分支），不得对其查询上下文
         this.history = state.branches.length > 0

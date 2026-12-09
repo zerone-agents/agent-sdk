@@ -131,9 +131,21 @@ export const MultiTaskTool: ToolDefinition = {
         is_error: true,
       }
     }
+    if (!context.sessionId) {
+      return {
+        type: 'tool_result',
+        tool_use_id: toolUseId,
+        content: 'Error: MultiTask requires sessionId context (issue #191).',
+        is_error: true,
+      }
+    }
     // R2/R18：父链预登记（幂等）+ 子 ownership 构造——集中 helper（防协议分叉；本组
     // 全部子任务共享 parent/toolUseId——兄弟关系，root 不变）
-    const childOwnership = await prepareChildOwnership(context, toolUseId, coordinator)
+    const childOwnership = await prepareChildOwnership(
+      { sessionId: context.sessionId, ownership: context.ownership },
+      toolUseId,
+      coordinator,
+    )
 
     const executions = tasks.map(async (task, index): Promise<SubtaskResult> => {
       const baseResult = { index, description: task.description }

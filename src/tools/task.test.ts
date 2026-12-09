@@ -92,6 +92,7 @@ function makeContext(overrides: Partial<SubagentContext> = {}): SubagentContext 
   return {
     cwd: '/tmp',
     agentId: 'general',
+    sessionId: 'general-session',
     runtime: makeRuntime(),
     subAgents: TEST_AGENTS,
     services: createEmptyServices(),
@@ -572,6 +573,20 @@ describe('todo storage threading (issue #128)', () => {
     expect(config.store).toBe(store)
   })
 
+  it('requires sessionId and performs no registration when it is missing (issue #191)', async () => {
+    const store = new InMemorySessionStore()
+    const result = await TaskTool.call({
+      prompt: 'test',
+      description: 'test task',
+      subagent_type: 'General',
+      subagent_name: 'general',
+    }, makeContext({ store, sessionId: undefined }))
+
+    expect(result.is_error).toBe(true)
+    expect(result.content).toContain('sessionId')
+    expect(await store.listSessions()).toEqual([])
+  })
+
   it('review R2: Task pre-registers the parent chain and wires child ownership', async () => {
     const store = new InMemorySessionStore()
     const coordinator = new WriteCoordinator({ store })
@@ -580,7 +595,7 @@ describe('todo storage threading (issue #128)', () => {
       description: 'test task',
       subagent_type: 'General',
       subagent_name: 'general',
-    }, makeContext({ store, coordinator, agentId: 'main-9', ownership: { rootSessionId: 'main-9' } }))
+    }, makeContext({ store, coordinator, sessionId: 'main-9', agentId: 'main-9', ownership: { rootSessionId: 'main-9' } }))
     expect(result.is_error).toBeFalsy()
     // Parent pre-registered (idempotent) by Task — before its first checkpoint
     expect(await store.loadSession('main-9')).not.toBeNull()

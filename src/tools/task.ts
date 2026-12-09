@@ -71,8 +71,20 @@ export const TaskTool: ToolDefinition = {
         is_error: true,
       }
     }
+    if (!context.sessionId) {
+      return {
+        type: 'tool_result',
+        tool_use_id: toolUseId,
+        content: 'Error: Task requires sessionId context (issue #191).',
+        is_error: true,
+      }
+    }
     // R2/R18：父链预登记（幂等）+ 子 ownership 构造——集中 helper（防协议分叉）
-    const childOwnership = await prepareChildOwnership(context, toolUseId, coordinator)
+    const childOwnership = await prepareChildOwnership(
+      { sessionId: context.sessionId, ownership: context.ownership },
+      toolUseId,
+      coordinator,
+    )
 
     const run = await runSubagent({
       runtime: ctx.runtime,
