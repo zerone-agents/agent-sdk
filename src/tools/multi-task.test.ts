@@ -86,6 +86,7 @@ function makeContext(overrides: Partial<SubagentContext> = {}): SubagentContext 
   return {
     cwd: '/tmp',
     agentId: 'general',
+    sessionId: 'general-session',
     runtime: makeRuntime(),
     subAgents: TEST_AGENTS,
     services: createEmptyServices(),
@@ -98,6 +99,17 @@ function makeContext(overrides: Partial<SubagentContext> = {}): SubagentContext 
 }
 
 describe('MultiTaskTool', () => {
+  it('requires sessionId and performs no registration when it is missing (issue #191)', async () => {
+    const store = new InMemorySessionStore()
+    const result = await MultiTaskTool.call({
+      tasks: [{ description: 'test', prompt: 'test', subagent_type: 'General', subagent_name: 'general' }],
+    }, makeContext({ store, sessionId: undefined }))
+
+    expect(result.is_error).toBe(true)
+    expect(result.content).toContain('sessionId')
+    expect(await store.listSessions()).toEqual([])
+  })
+
   beforeEach(async () => {
     vi.mocked(QueryEngine).mockReset()
     vi.mocked(QueryEngine).mockImplementation(function (this: any, config: any) {

@@ -106,15 +106,15 @@ export function buildSubagentSystemPrompt(
  * 集中派生协议（root 不变、parent = 直接父、toolUseId 锚定派生点），防协议分叉。
  */
 export async function prepareChildOwnership(
-  context: { agentId: string; ownership?: SessionOwnership },
+  context: { sessionId: string; ownership?: SessionOwnership },
   toolUseId: string,
   coordinator: WriteCoordinator,
 ): Promise<SessionOwnership> {
-  const parentOwnership = context.ownership ?? { rootSessionId: context.agentId }
-  await coordinator.execute(context.agentId, { kind: 'register', ownership: parentOwnership })
+  const parentOwnership = context.ownership ?? { rootSessionId: context.sessionId }
+  await coordinator.execute(context.sessionId, { kind: 'register', ownership: parentOwnership })
   return {
     rootSessionId: parentOwnership.rootSessionId,
-    parentSessionId: context.agentId,
+    parentSessionId: context.sessionId,
     parentToolUseId: toolUseId,
   }
 }
