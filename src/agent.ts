@@ -42,7 +42,7 @@ import { acquireMCPConnection } from './mcp/pool.js'
 import { isSdkServerConfig } from './sdk-mcp-server.js'
 import { resolveTransportKind } from './mcp/client.js'
 import { adaptToDiagnosticsSink, createDiagnosticsSink, sanitizeLogField, stableErrorType, type DiagnosticsSink } from './utils/diagnostics.js'
-import { WriteCoordinator } from './store/coordinator.js'
+import { CoordinatorUnknownError, WriteCoordinator } from './store/coordinator.js'
 import { CommittedMessageIndex } from './store/index-map.js'
 import { prepareOperation } from './store/prepare.js'
 import { planAndCommitCompact } from './store/compact-commit.js'
@@ -275,6 +275,8 @@ export class Agent {
   }
   /** True when durable context restoration failed and history must be reloaded before another query. */
   private historyResyncRequired = false
+  /** Original prepared operation when the failed strip revision had an unknown commit outcome. */
+  private resyncUnknownPrepared?: PreparedOperation
 
   /** Per-agent skill registry: defaultRegistry (programmatic) as base + own filesystem overlay. */
   readonly skillRegistry = new SkillRegistry(defaultRegistry)
@@ -823,22 +825,9 @@ export class Agent {
     })
 
     // If a prior strip-revision failure could not even read durable context,
-    // never continue on the stale pre-input snapshot: reload from the store
-    // (failing before any model call if the store is still unreadable).
-    if (this.historyResyncRequired) {
-      const store = this.v4store
-      if (!store) throw new Error('Cannot resync session history without a store')
-      const state = await store.loadSession(this.sid)
-      this.history = state && state.branches.length > 0
-        ? await store.loadContext(this.sid, state.currentBranchId)
-        : []
-      if (state) {
-        this.v4Index = await CommittedMessageIndex.rebuild(store, this.sid, state.currentBranchId || 'b1')
-        this.v4Revision = state.revision
-        this.sessionRevision = state.revision
-      }
+    // never continue on the stale pre-input snapshot: reload before model work.
+    if (await this.ensureHistoryResync()) {
       this.currentEngine = null
-      this.historyResyncRequired = false
     }
 
     // Sync from previous engine — external modifications (e.g. revert)
@@ -983,17 +972,13 @@ export class Agent {
             // checkpoint it as ordinary messages: restore the latest durable
             // store context (which also includes any revisions that DID land).
             skipFinalPersistence = true
-            const durableStore = this.v4store
+            const unknownPrepared = error instanceof CoordinatorUnknownError ? error.prepared : undefined
             let restored = false
-            if (durableStore) {
+            if (this.v4store) {
               try {
-                const durableState = await durableStore.loadSession(this.sid)
-                const durableHistory = durableState && durableState.branches.length > 0
-                  ? await durableStore.loadContext(this.sid, durableState.currentBranchId)
-                  : []
+                const durableHistory = await this.loadAcceptedDurableHistory(unknownPrepared)
                 engine.restore({ ...engine.snapshot(), messages: durableHistory })
                 this.history = engine.getMessages()
-                this.historyResyncRequired = false
                 restored = true
               } catch {
                 // Fall through to the pre-submit in-memory snapshot below.
@@ -1003,6 +988,7 @@ export class Agent {
               engine.restore(preSubmitSnapshot)
               this.history = engine.getMessages()
               this.historyResyncRequired = true
+              this.resyncUnknownPrepared = unknownPrepared
             }
             throw error
           }
@@ -1207,6 +1193,54 @@ export class Agent {
     this.v4Revision = result.receipt.revision ?? this.v4Revision
     this.engineCompactRevision = this.v4Revision   // own-compact 识别回执
     this.sessionRevision = this.v4Revision
+  }
+
+  /**
+   * Shared pre-operation guard for query() and compactStream(): if a prior strip
+   * revision failed and its immediate durable read also failed, reload from the
+   * store before any model request or compaction plan is built. Never accepts an
+   * unexplained external revision: after CoordinatorUnknownError we confirm our
+   * exact prepared operation receipt and require state.revision to match either
+   * our last known revision or that receipt's revision.
+   */
+  private async ensureHistoryResync(): Promise<boolean> {
+    if (!this.historyResyncRequired) return false
+    await this.loadAcceptedDurableHistory(this.resyncUnknownPrepared)
+    return true
+  }
+
+  private async loadAcceptedDurableHistory(
+    unknownPrepared?: PreparedOperation,
+  ): Promise<NormalizedMessageParam[]> {
+    const store = this.v4store
+    if (!store) throw new Error('Cannot resync session history without a store')
+    let confirmedRevision: number | undefined
+    if (unknownPrepared && this.v4coordinator) {
+      const receipt = await this.v4coordinator.query(this.sid, unknownPrepared.operationId)
+      if (receipt !== null) confirmedRevision = receipt.revision
+    }
+    const state = await store.loadSession(this.sid)
+    if (!state) throw new SessionNotFoundError(this.sid)
+    const isLastKnownRevision = state.revision === this.v4Revision
+    const isConfirmedOwnRevision = confirmedRevision !== undefined && state.revision === confirmedRevision
+    if (!isLastKnownRevision && !isConfirmedOwnRevision) {
+      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+    }
+
+    // Complete all reads before mutating in-memory cursor/index state.
+    const durableHistory = state.branches.length > 0
+      ? await store.loadContext(this.sid, state.currentBranchId)
+      : []
+    const rebuiltIndex = await CommittedMessageIndex.rebuild(
+      store, this.sid, state.currentBranchId || 'b1',
+    )
+    this.history = durableHistory
+    this.v4Index = rebuiltIndex
+    this.v4Revision = state.revision
+    this.sessionRevision = state.revision
+    this.historyResyncRequired = false
+    this.resyncUnknownPrepared = undefined
+    return durableHistory
   }
 
   /**
@@ -1441,6 +1475,9 @@ export class Agent {
    */
   async *compactStream(opts?: { protectedQueries?: number; toolProtectedQueries?: number }): AsyncGenerator<SDKCompactMessage> {
     await this.setupDone
+    if (await this.ensureHistoryResync()) {
+      this.currentEngine = null
+    }
     await this.executeHooks('PreCompact')
     let pre: NormalizedMessageParam[] | undefined
     let compacted = false

@@ -462,12 +462,20 @@ export class QueryEngine {
         // when normalization merged same-role messages or dropped orphaned
         // tool results (e.g. resumed or externally-appended transcripts).
         const imageStripChanges = applyImageStripPlan(this.messages, bodySizeResult.strippedBlocks)
+        // Expose detached replacement records: mutating a host-facing warning
+        // must never alter the in-memory transcript or provider request objects.
+        const publicStripChanges = imageStripChanges.map((change) => ({
+          messageId: change.messageId,
+          blockIndex: change.blockIndex,
+          ...(change.subIndex !== undefined ? { subIndex: change.subIndex } : {}),
+          replacement: { ...change.replacement },
+        }))
         yield {
           type: 'system',
           subtype: 'warning',
           message: `Request body exceeded ${maxBodyBytes} byte limit. ${bodySizeResult.strippedCount} image(s) removed from older messages.`,
           imageStripMessageIds: [...new Set(imageStripChanges.map((change) => change.messageId))],
-          imageStripChanges,
+          imageStripChanges: publicStripChanges,
         } as SDKMessage
       }
 

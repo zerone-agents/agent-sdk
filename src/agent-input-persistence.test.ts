@@ -1139,3 +1139,181 @@ describe('review round 5 regressions (issue #195)', () => {
     expect(checkpointCommits).toBe(1)
   })
 })
+
+describe('review round 6 regressions (issue #195)', () => {
+  it('resyncs durable history before manual compact so the accepted instruction stays in context and covers', async () => {
+    const sessionId = 'compact-after-failed-resync'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: NormalizedMessageParam[][] = []
+    let summarizeCalls = 0
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, {
+      apiType: 'anthropic-messages',
+      async createMessage(params): Promise<CreateMessageResponse> {
+        if (params.system.includes('conversation summarizer')) {
+          summarizeCalls++
+          return {
+            content: [{ type: 'text', text: `SUMMARY_${summarizeCalls}` }],
+            stopReason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+          }
+        }
+        return {
+          content: [{ type: 'text', text: 'plain reply' }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+        }
+      },
+      async *createMessageStream(params): AsyncGenerator<StreamChunk> {
+        requests.push(params.messages)
+        yield { type: 'text', index: 0, delta: 'reply' }
+        yield { type: 'done', index: -1 }
+      },
+    })
+
+    await drain(agent, 'one')
+    await drain(agent, 'two')
+    await drain(agent, 'three')
+
+    let failRevise = false
+    let failNextContextRead = false
+    const originalCommit = store.commit.bind(store)
+    const originalLoadContext = store.loadContext.bind(store)
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (failRevise && prepared.kind === 'revise') {
+        failRevise = false
+        failNextContextRead = true
+        throw new WriteNotAuthorizedError('revise rejected once')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    store.loadContext = async (sid, branchId) => {
+      if (failNextContextRead) {
+        failNextContextRead = false
+        throw new Error('transient loadContext failure')
+      }
+      return originalLoadContext(sid, branchId)
+    }
+
+    failRevise = true
+    await expect(drain(agent, [
+      { type: 'text', text: 'X_AFTER_THREE' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'K'.repeat(5000) } },
+    ] as ContentBlockParam[], { maxRequestBodyBytes: 1024 })).rejects.toThrow(WriteNotAuthorizedError)
+
+    await agent.compact({ protectedQueries: 1 })
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const branch = state.branches.find((item) => item.branchId === state.currentBranchId)!
+    const records = await store.loadRecords(sessionId, branch.records)
+    const xRecord = records.find((record) => record && textOf(record.message).startsWith('X_AFTER_THREE'))
+    if (!xRecord) throw new Error('X record missing')
+    const covers = branch.context.segments.flatMap((segment) =>
+      segment.kind === 'summary' ? segment.covers.recordIds : [])
+    expect(covers).not.toContain(xRecord.recordId)
+
+    const persistedUsers = (await store.loadContext(sessionId, state.currentBranchId))
+      .filter((message) => message.role === 'user')
+      .map(textOf)
+    expect(persistedUsers.filter((text) => text.startsWith('X_AFTER_THREE'))).toHaveLength(1)
+
+    const resumedRequests: NormalizedMessageParam[][] = []
+    const resumed = makeAgent(store, new WriteCoordinator({ store }), sessionId, { resume: sessionId })
+    injectProvider(resumed, textProvider((messages) => resumedRequests.push(messages)))
+    await drain(resumed, 'continue')
+    const serialized = JSON.stringify(resumedRequests[0])
+    expect(serialized.match(/X_AFTER_THREE/g)).toHaveLength(1)
+    const xMessageIndex = resumedRequests[0]!.findIndex((message) => textOf(message).includes('X_AFTER_THREE'))
+    expect(xMessageIndex).toBeGreaterThanOrEqual(0)
+    const targetContent = resumedRequests[0]![xMessageIndex]!.content
+    expect(Array.isArray(targetContent)).toBe(true)
+    if (Array.isArray(targetContent)) {
+      const xBlockIndex = targetContent.findIndex((block) => block.type === 'text' && block.text.includes('X_AFTER_THREE'))
+      const continueBlockIndex = targetContent.findIndex((block) => block.type === 'text' && block.text.trim() === 'continue')
+      expect(xBlockIndex).toBeGreaterThanOrEqual(0)
+      expect(continueBlockIndex).toBeGreaterThan(xBlockIndex)
+    }
+  })
+
+  it('accepts an unknown revise once its original receipt confirms it committed, avoiding later conflicts', async () => {
+    const sessionId = 'unknown-revise-committed'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId)
+    const requests: NormalizedMessageParam[][] = []
+    injectProvider(agent, textProvider((messages) => requests.push(messages)))
+    await drain(agent, 'first round')
+
+    let failUnknownOnce = true
+    const originalCommit = store.commit.bind(store)
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (prepared.kind === 'revise' && failUnknownOnce) {
+        failUnknownOnce = false
+        const receipt = await originalCommit(sid, prepared, opts)
+        // Simulate losing the commit response after durable success.
+        throw new Error(`connection lost after committing ${receipt.operationId}`)
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+
+    let unknownError: unknown
+    try {
+      await drain(agent, [
+        { type: 'text', text: 'look image' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'L'.repeat(5000) } },
+      ] as ContentBlockParam[], { maxRequestBodyBytes: 1024 })
+    } catch (error) {
+      unknownError = error
+    }
+    expect(unknownError).toBeInstanceOf(CoordinatorUnknownError)
+    if (!(unknownError instanceof CoordinatorUnknownError)) throw new Error('expected unknown error')
+    const confirmed = await coordinator.query(sessionId, unknownError.prepared.operationId)
+    expect(confirmed?.kind).toBe('revise')
+    const retried = await coordinator.retry(sessionId, unknownError.prepared)
+    expect(retried.operationId).toBe(unknownError.prepared.operationId)
+
+    await drain(agent, 'continue one')
+    await drain(agent, 'continue two')
+    await agent.close()
+    for (const request of requests.slice(-2)) {
+      expect(JSON.stringify(request).match(/look image/g)).toHaveLength(1)
+    }
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    expect(context.filter((message) => textOf(message).startsWith('look image'))).toHaveLength(1)
+    expect(hasImage(context)).toBe(false)
+  })
+
+  it('does not let host mutation of warning imageStripChanges alter the provider request or history', async () => {
+    const sessionId = 'warning-replacement-isolation'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinator, sessionId, { maxRequestBodyBytes: 1024 })
+    injectProvider(agent, textProvider((messages) => requests.push(messages)))
+
+    for await (const event of agent.query([
+      { type: 'text', text: 'look' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'M'.repeat(5000) } },
+    ] as ContentBlockParam[])) {
+      if (event.type === 'system' && event.subtype === 'warning' && event.imageStripChanges?.length) {
+        const replacement = event.imageStripChanges[0]!.replacement
+        replacement.text = 'HOST_MUTATED_PLACEHOLDER'
+      }
+    }
+
+    expect(requests).toHaveLength(1)
+    expect(JSON.stringify(requests[0])).not.toContain('HOST_MUTATED_PLACEHOLDER')
+    expect(JSON.stringify(requests[0])).toContain('removed to fit request size limit')
+    const exposed = await agent.getMessageHistory()
+    expect(JSON.stringify(exposed)).not.toContain('HOST_MUTATED_PLACEHOLDER')
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const persisted = await store.loadContext(sessionId, state.currentBranchId)
+    expect(JSON.stringify(persisted)).not.toContain('HOST_MUTATED_PLACEHOLDER')
+  })
+})
