@@ -309,10 +309,10 @@ export class QueryEngine {
     const userTimestamp = new Date().toISOString()
     this.messages.push({ role: 'user', content, id: userMessageId, timestamp: userTimestamp })
 
-    // Emit the user message id so callers (e.g. host applications) can target it for revert.
-    yield { type: 'user', uuid: userMessageId, timestamp: userTimestamp } as SDKMessage
-
-    // Snapshot workspace before processing — attach to user message for revert support
+    // Snapshot workspace before processing — attach to user message for revert support.
+    // This must happen before yielding the accepted user event (#195): hosts persist
+    // that event immediately, and the durable record must keep the same snapshot
+    // metadata as the final checkpoint did before early persistence existed.
     if (this.snapshotEngine) {
       try {
         const beforeHash = await this.snapshotEngine.track()
@@ -324,6 +324,9 @@ export class QueryEngine {
         // non-fatal — snapshot tracking is best-effort
       }
     }
+
+    // Emit the user message id so callers (e.g. host applications) can target it for revert.
+    yield { type: 'user', uuid: userMessageId, timestamp: userTimestamp } as SDKMessage
 
     // Build static prompt parts once per query; the date block is re-rendered per turn.
     const promptParts = await buildSystemPromptParts(this.config)

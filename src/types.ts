@@ -85,6 +85,12 @@ export interface SDKUserMessage {
   uuid: string
   /** When the message entered engine history — identical to the history message's timestamp. */
   timestamp: string
+  /** True when the accepted input was durably checkpointed before model work started. */
+  persisted?: boolean
+  /** Checkpoint operation receipt for the durable accepted input, when persistence is enabled. */
+  operationId?: string
+  /** Session revision written by that checkpoint. */
+  revision?: number
 }
 
 export interface SDKAssistantMessage {

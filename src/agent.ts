@@ -877,12 +877,27 @@ export class Agent {
           // point, so they leave no register-only empty row (the old
           // persistCheckpoint invariant). Idempotent via v4Registered.
           await this.ensureV4Registered()
+          // #195: persist the accepted user message immediately instead of
+          // waiting for the final checkpoint after a long query. The engine
+          // has already accepted the input (hooks passed); its history now
+          // contains the user message, so commit that prefix before any model
+          // or tool work starts. The final checkpoint later commits only the
+          // assistant/tool records that were not part of this prefix.
+          this.history = engine.getMessages()
+          const receipt = await this.persistAcceptedInput()
           this.messageLog.push({
             type: 'user',
             message: { role: 'user', content: input },
             uuid: event.uuid,
             timestamp: event.timestamp,
           })
+          yield {
+            ...event,
+            persisted: receipt !== undefined,
+            ...(receipt?.operationId !== undefined ? { operationId: receipt.operationId } : {}),
+            ...(receipt?.revision !== undefined ? { revision: receipt.revision } : {}),
+          }
+          continue
         } else if (event.type === 'assistant') {
           event.session_id = this.sid
           this.messageLog.push({
@@ -1088,6 +1103,17 @@ export class Agent {
     this.v4Revision = result.receipt.revision ?? this.v4Revision
     this.engineCompactRevision = this.v4Revision   // own-compact 识别回执
     this.sessionRevision = this.v4Revision
+  }
+
+  /**
+   * Persist the accepted user input before model/tool work starts (issue #195).
+   * Returns the checkpoint receipt when durability is enabled, otherwise
+   * undefined (ephemeral agent / persistence disabled).
+   */
+  private async persistAcceptedInput(): Promise<OperationReceipt | undefined> {
+    if (this.cfg.persistSession === false) return undefined
+    if (!this.v4store || !this.v4coordinator) return undefined
+    return this.persistCheckpoint()
   }
 
   /**
