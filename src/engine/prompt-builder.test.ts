@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { buildSystemPrompt, buildEnvironmentPrompt } from './prompt-builder.js'
+import {
+  buildSystemPrompt,
+  buildEnvironmentPrompt,
+  buildSystemPromptParts,
+  renderSystemPrompt,
+} from './prompt-builder.js'
 import type { QueryEngineConfig } from '../types.js'
 
 function makeConfig(overrides: Partial<QueryEngineConfig> = {}): QueryEngineConfig {
@@ -48,6 +53,37 @@ describe('buildSystemPrompt', () => {
     } as any)
     const prompt = await buildSystemPrompt(config)
     expect(prompt).toContain('Extra instructions')
+  })
+})
+
+describe('runtime current date inside environment (issue #194)', () => {
+  it('renders exactly one Today\'s date line inside <environment> and no current_date wrapper', async () => {
+    const prompt = await buildSystemPrompt(makeConfig(), new Date('2026-12-19T12:00:00Z'))
+    const envStart = prompt.indexOf('<environment>')
+    const envEnd = prompt.indexOf('</environment>')
+    const dateIndex = prompt.indexOf("Today's date:")
+
+    expect(prompt.match(/Today's date:/g)).toHaveLength(1)
+    expect(dateIndex).toBeGreaterThan(envStart)
+    expect(dateIndex).toBeLessThan(envEnd)
+    expect(prompt).not.toContain('<current_date>')
+    expect(prompt).toMatch(/Today's date: \d{4}-\d{2}-\d{2} \(.+?, UTC[+-]\d{2}:\d{2}\)/)
+  })
+
+  it('keeps static before/after segments stable and changes only the date lines', async () => {
+    const parts = await buildSystemPromptParts(makeConfig())
+    const a = renderSystemPrompt(parts, new Date('2026-12-12T12:00:00Z'))
+    const b = renderSystemPrompt(parts, new Date('2026-12-19T12:00:00Z'))
+    const aDateText = a.slice(parts.beforeDate.length, a.length - parts.afterDate.length)
+    const bDateText = b.slice(parts.beforeDate.length, b.length - parts.afterDate.length)
+
+    expect(a).not.toBe(b)
+    expect(a.startsWith(parts.beforeDate)).toBe(true)
+    expect(a.endsWith(parts.afterDate)).toBe(true)
+    expect(b.startsWith(parts.beforeDate)).toBe(true)
+    expect(b.endsWith(parts.afterDate)).toBe(true)
+    expect(aDateText).not.toBe(bDateText)
+    expect(aDateText).not.toContain('<current_date>')
   })
 })
 
