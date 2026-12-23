@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { buildSystemPrompt, buildEnvironmentPrompt } from './prompt-builder.js'
+import {
+  buildSystemPrompt,
+  buildEnvironmentPrompt,
+  buildSystemPromptParts,
+  renderSystemPrompt,
+} from './prompt-builder.js'
 import type { QueryEngineConfig } from '../types.js'
 
 function makeConfig(overrides: Partial<QueryEngineConfig> = {}): QueryEngineConfig {
@@ -48,6 +53,23 @@ describe('buildSystemPrompt', () => {
     } as any)
     const prompt = await buildSystemPrompt(config)
     expect(prompt).toContain('Extra instructions')
+  })
+})
+
+describe('current date prompt block (issue #194)', () => {
+  it('renders exactly one current_date block through buildSystemPrompt', async () => {
+    const prompt = await buildSystemPrompt(makeConfig(), new Date('2026-12-19T12:00:00Z'))
+    expect(prompt.match(/<current_date>/g)).toHaveLength(1)
+    expect(prompt.match(/<\/current_date>/g)).toHaveLength(1)
+    expect(prompt).toContain("Today's date: 2026-12-19")
+  })
+
+  it('keeps static prompt stable and changes only the date block', async () => {
+    const parts = await buildSystemPromptParts(makeConfig())
+    const a = renderSystemPrompt(parts, new Date('2026-12-12T07:36:00Z'))
+    const b = renderSystemPrompt(parts, new Date('2026-12-19T07:36:00Z'))
+    expect(a).not.toBe(b)
+    expect(a.slice(0, a.indexOf('<current_date>'))).toBe(b.slice(0, b.indexOf('<current_date>')))
   })
 })
 

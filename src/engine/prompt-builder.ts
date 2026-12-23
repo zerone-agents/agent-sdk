@@ -6,7 +6,7 @@
  */
 
 import type { QueryEngineConfig } from '../types.js'
-import { getSystemContext } from '../utils/context.js'
+import { getCurrentDateBlock, getSystemContext } from '../utils/context.js'
 import { loadAgentsMd } from '../utils/agents-md.js'
 import { formatSkillsForSystemPrompt } from '../skills/registry.js'
 import { SYSTEM_PROMPTS, resolvePrompt } from '../prompts/system-prompts.js'
@@ -97,18 +97,36 @@ export async function buildEnvironmentPrompt(config: QueryEngineConfig): Promise
   return parts.join('\n\n')
 }
 
+export interface SystemPromptParts {
+  staticPrompt: string
+}
+
 /**
- * Build the full system prompt: base prompt + environment + optional appendPrompt.
+ * Build the static portion of the system prompt once per session:
+ * base prompt + environment + optional appendPrompt.
  */
-export async function buildSystemPrompt(config: QueryEngineConfig): Promise<string> {
+export async function buildSystemPromptParts(config: QueryEngineConfig): Promise<SystemPromptParts> {
   const basePrompt = resolvePrompt(config.resolved.definition.prompt) ?? SYSTEM_PROMPTS.default
   const envPrompt = await buildEnvironmentPrompt(config)
 
-  let result = basePrompt + '\n\n' + envPrompt
-
+  let staticPrompt = basePrompt + '\n\n' + envPrompt
   if (config.resolved.definition.appendPrompt) {
-    result += '\n\n' + config.resolved.definition.appendPrompt
+    staticPrompt += '\n\n' + config.resolved.definition.appendPrompt
   }
 
-  return result
+  return { staticPrompt }
+}
+
+/**
+ * Render a system prompt from pre-built parts, appending a fresh date block.
+ */
+export function renderSystemPrompt(parts: SystemPromptParts, now: Date = new Date()): string {
+  return parts.staticPrompt + '\n\n' + getCurrentDateBlock(now)
+}
+
+/**
+ * Build the full system prompt: base prompt + environment + optional appendPrompt + current date.
+ */
+export async function buildSystemPrompt(config: QueryEngineConfig, now: Date = new Date()): Promise<string> {
+  return renderSystemPrompt(await buildSystemPromptParts(config), now)
 }

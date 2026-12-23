@@ -6,7 +6,6 @@
  * - Working directory
  * - Git repo status
  * - Platform
- * - Current date
  *
  * Project instructions (AGENTS.md) are handled separately by agents-md.ts.
  */
@@ -46,7 +45,6 @@ async function isGitRepo(cwd: string): Promise<boolean> {
  *   Working directory: /Users/zero/project
  *   Is directory a git repo: yes
  *   Platform: darwin
- *   Today's date: Sun Apr 13 2026
  *   </environment>
  */
 export async function getSystemContext(cwd: string, model?: string): Promise<string> {
@@ -60,8 +58,40 @@ export async function getSystemContext(cwd: string, model?: string): Promise<str
   lines.push(`Working directory: ${cwd}`)
   lines.push(`Is directory a git repo: ${await isGitRepo(cwd) ? 'yes' : 'no'}`)
   lines.push(`Platform: ${process.platform}`)
-  lines.push(`Today's date: ${new Date().toDateString()}`)
   lines.push('</environment>')
 
   return lines.join('\n')
+}
+
+function normalizeUtcOffset(value: string): string {
+  if (value === 'GMT' || value === 'UTC') return 'UTC+00:00'
+  return value.replace(/^(GMT|UTC)/, 'UTC')
+}
+
+/**
+ * Build the runtime <current_date> block.
+ *
+ * Contains only the local date, IANA timezone, and UTC offset — no time of day.
+ */
+export function getCurrentDateBlock(
+  now: Date = new Date(),
+  timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    timeZoneName: 'longOffset',
+  }).formatToParts(now)
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? ''
+  const date = `${get('year')}-${get('month')}-${get('day')}`
+  const offset = normalizeUtcOffset(get('timeZoneName') || 'GMT')
+
+  return [
+    '<current_date>',
+    `Today's date: ${date} (${timeZone}, ${offset})`,
+    'Use this runtime date as the sole source of truth when interpreting relative dates such as "today", "tomorrow", "this week", or "this month". Dates in conversation history, compacted summaries, and memory are historical context from their original time and must not override this runtime date. If the user explicitly specifies a business date or timezone for a request, follow the user\'s explicit instruction for that request.',
+    '</current_date>',
+  ].join('\n')
 }
