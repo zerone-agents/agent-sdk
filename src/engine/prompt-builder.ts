@@ -19,7 +19,7 @@ import { truncateForCatalog } from '../tools/helpers.js'
 export async function buildEnvironmentPrompt(config: QueryEngineConfig): Promise<string> {
   const parts: string[] = []
 
-  // Environment block (<env> XML with model identity, platform, date, etc.)
+  // Environment block (<env> XML with model identity, platform, etc.)
   try {
     const sysCtx = await getSystemContext(config.runtime.cwd, config.runtime.model)
     if (sysCtx) parts.push(sysCtx)
@@ -102,7 +102,7 @@ export interface SystemPromptParts {
 }
 
 /**
- * Build the static portion of the system prompt once per session:
+ * Build the static portion of the system prompt once per query:
  * base prompt + environment + optional appendPrompt.
  */
 export async function buildSystemPromptParts(config: QueryEngineConfig): Promise<SystemPromptParts> {
