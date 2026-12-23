@@ -60,7 +60,10 @@ import type { RetryEvent } from './utils/retry.js'
 import { normalizeMessagesForAPI } from './utils/messages.js'
 import type { ToolInputFormatError } from './utils/tool-input.js'
 import type { HookRegistry, HookInput, HookOutput } from './hooks.js'
-import { buildSystemPrompt } from './engine/prompt-builder.js'
+import {
+  buildSystemPromptParts,
+  renderSystemPrompt,
+} from './engine/prompt-builder.js'
 import { buildResponseFromChunks } from './engine/stream-parser.js'
 import type { ToolUseBlock } from './engine/tool-executor.js'
 import { executeTools as executeToolsFn } from './engine/tool-executor.js'
@@ -322,8 +325,9 @@ export class QueryEngine {
       }
     }
 
-    // Build system prompt
-    const systemPrompt = await buildSystemPrompt(this.config)
+    // Build static prompt parts once per query; the date block is re-rendered per turn.
+    const promptParts = await buildSystemPromptParts(this.config)
+    let systemPrompt = renderSystemPrompt(promptParts)
 
     // Seed the FindTool registry's deferredTools (resolved may change between
     // queries via overrides) but PRESERVE activatedTools across queries —
@@ -377,6 +381,8 @@ export class QueryEngine {
 
     while (turnsRemaining > 0) {
       if (this.config.abortSignal?.aborted) break
+
+      systemPrompt = renderSystemPrompt(promptParts)
 
       // Check budget
       if (this.config.maxBudgetUsd && this.totalCost >= this.config.maxBudgetUsd) {
