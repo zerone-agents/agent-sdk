@@ -1938,6 +1938,7 @@ describe('review round 12 regressions (issue #195)', () => {
 
     const report = await importLegacySession({
       store,
+      legacyTodosReader: async () => null,
       legacyReader: async () => ({
         metadata: {
           id: sessionId,
@@ -1967,5 +1968,93 @@ describe('review round 12 regressions (issue #195)', () => {
     }
     expect(JSON.stringify(requests[0])).toContain('Y_AFTER_IMPORT')
     expect(JSON.stringify(requests[1])).toContain('Z_AFTER_IMPORT')
+  })
+
+  it('keeps resync required when any read during rev0 legacy history reload fails once', async () => {
+    for (const failurePoint of ['loadSession', 'loadContext', 'loadRecords'] as const) {
+      const sessionId = `rev0-import-read-failure-${failurePoint}`
+      const store = new InMemorySessionStore()
+      const coordinator = new WriteCoordinator({ store })
+      const requests: NormalizedMessageParam[][] = []
+      const agent = makeAgent(store, coordinator, sessionId)
+      injectProvider(agent, textProvider((messages) => requests.push(messages)))
+
+      const originalCommit = store.commit.bind(store)
+      let dropRegisterAck = true
+      store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+        if (dropRegisterAck && prepared.kind === 'register') {
+          dropRegisterAck = false
+          await originalCommit(sid, prepared, opts)
+          throw new Error('register committed but ack lost')
+        }
+        return originalCommit(sid, prepared, opts)
+      }
+      await expect(drain(agent, 'UNPERSISTED_FIRST_PROMPT')).rejects.toThrow(CoordinatorUnknownError)
+      store.commit = originalCommit
+
+      const report = await importLegacySession({
+        store,
+        legacyTodosReader: async () => null,
+        legacyReader: async () => ({
+          metadata: {
+            id: sessionId,
+            cwd: '/legacy',
+            model: 'legacy-model',
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+            messageCount: 2,
+          },
+          messages: [
+            { id: 'legacy-u1', role: 'user' as const, content: 'IMPORTED_READFAULT_INSTRUCTION' },
+            { id: 'legacy-a1', role: 'assistant' as const, content: 'IMPORTED_READFAULT_REPLY' },
+          ],
+        }),
+      }, sessionId)
+      expect(report.status).toBe('imported')
+
+      let failRead = true
+      if (failurePoint === 'loadSession') {
+        const original = store.loadSession.bind(store)
+        store.loadSession = async (sid) => {
+          if (failRead) {
+            failRead = false
+            throw new Error('transient loadSession failure')
+          }
+          return original(sid)
+        }
+      } else if (failurePoint === 'loadContext') {
+        const original = store.loadContext.bind(store)
+        store.loadContext = async (sid, branchId) => {
+          if (failRead) {
+            failRead = false
+            throw new Error('transient loadContext failure')
+          }
+          return original(sid, branchId)
+        }
+      } else {
+        const original = store.loadRecords.bind(store)
+        store.loadRecords = async (sid, ids) => {
+          if (failRead) {
+            failRead = false
+            throw new Error('transient loadRecords failure')
+          }
+          return original(sid, ids)
+        }
+      }
+
+      await expect(drain(agent, 'Y_RETRY_AFTER_READ_FAILURE')).rejects.toThrow('transient')
+      expect(failRead).toBe(false)
+      expect(requests).toHaveLength(0)
+
+      await drain(agent, 'Y_RETRY_AFTER_READ_FAILURE')
+      await drain(agent, 'Z_AFTER_READ_FAILURE')
+
+      expect(requests).toHaveLength(2)
+      for (const request of requests) {
+        const serialized = JSON.stringify(request)
+        expect(serialized.match(/IMPORTED_READFAULT_INSTRUCTION/g)).toHaveLength(1)
+        expect(serialized).toContain('IMPORTED_READFAULT_REPLY')
+      }
+    }
   })
 })

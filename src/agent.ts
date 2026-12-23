@@ -1309,7 +1309,13 @@ export class Agent {
       await this.loadVerifiedDurableContext(receipt.revision)
       return true
     }
-    if (receipt.kind === 'register') this.v4Registered = true
+    if (receipt.kind === 'register') {
+      this.v4Registered = true
+      // Keep resync pending until a verified durable context+index reload
+      // succeeds; otherwise a transient read failure would make retries skip
+      // rev0 imported history.
+      this.historyResyncRequired = true
+    }
     return false
   }
 
