@@ -206,7 +206,7 @@ export function createSessionManagerV2(init: SessionManagerV2Init): SessionManag
  * - 命中摘要（covers 覆盖被修订消息）：摘要失效——原位展开为 records 段
  *   （covers ∩ 新有效版本：每消息取当前 effective 版本，目标消息取新 record）。
  */
-function buildReviseContext(
+export function buildReviseContext(
   branch: Branch,
   currentRecordId: string,
   newRecordId: string,

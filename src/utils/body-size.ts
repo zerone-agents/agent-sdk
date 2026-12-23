@@ -1,4 +1,5 @@
 import { DEFAULT_MAX_REQUEST_BODY_BYTES } from './tokens.js'
+import type { NormalizedContentBlock } from '../providers/types.js'
 
 export function estimateBodyBytes(messages: any[], systemPrompt?: string): number {
   let size = 0
@@ -118,7 +119,16 @@ export function enforceBodySizeLimit(
   const result = messages.map((msg) => {
     if (typeof msg.content === 'string') return msg
     if (!Array.isArray(msg.content)) return msg
-    return { ...msg, content: [...msg.content] }
+    // Also isolate nested tool_result containers: mutating block.content below
+    // must not alter the caller's original message before applyImageStripPlan
+    // can locate the original image block by identity (#195 review).
+    return {
+      ...msg,
+      content: msg.content.map((block: NormalizedContentBlock) =>
+        block?.type === 'tool_result' && Array.isArray(block.content)
+          ? { ...block, content: [...block.content] }
+          : block),
+    }
   })
 
   const locations = collectImageLocations(result)

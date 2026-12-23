@@ -25,6 +25,7 @@ import type {
   ThinkingConfig,
   EngineSnapshot,
   AgentInput,
+  SDKImageStripChange,
 } from './types.js'
 import type {
   LLMProvider,
@@ -111,19 +112,20 @@ function toProviderTool(tool: ToolDefinition): NormalizedTool {
 function applyImageStripPlan(
   messages: NormalizedMessageParam[],
   plan: Array<{ target: any; replacement: any }>,
-): void {
+): SDKImageStripChange[] {
+  const changes: SDKImageStripChange[] = []
   for (const { target, replacement } of plan) {
     for (let mi = 0; mi < messages.length; mi++) {
       const msg = messages[mi]
       if (!Array.isArray(msg.content)) continue
       let content = msg.content as any[]
-      let changed = false
+      let changePosition: Pick<SDKImageStripChange, 'blockIndex' | 'subIndex'> | undefined
 
       for (let bi = 0; bi < content.length; bi++) {
         const block = content[bi]
         if (block === target) {
           content = [...content.slice(0, bi), replacement, ...content.slice(bi + 1)]
-          changed = true
+          changePosition = { blockIndex: bi }
           break
         }
         // Nested image inside a tool_result content array
@@ -135,19 +137,28 @@ function applyImageStripPlan(
               content: [...block.content.slice(0, si), replacement, ...block.content.slice(si + 1)],
             }
             content = [...content.slice(0, bi), newBlock, ...content.slice(bi + 1)]
-            changed = true
+            changePosition = { blockIndex: bi, subIndex: si }
             break
           }
         }
       }
 
-      if (changed) {
+      if (changePosition !== undefined) {
         // A block object lives in exactly one message — stop after applying.
         messages[mi] = { ...msg, content }
+        const messageId = (msg as { id?: string }).id
+        if (messageId !== undefined) {
+          changes.push({
+            messageId,
+            ...changePosition,
+            replacement: replacement as SDKImageStripChange['replacement'],
+          })
+        }
         break
       }
     }
   }
+  return changes
 }
 
 /**
@@ -309,10 +320,10 @@ export class QueryEngine {
     const userTimestamp = new Date().toISOString()
     this.messages.push({ role: 'user', content, id: userMessageId, timestamp: userTimestamp })
 
-    // Emit the user message id so callers (e.g. host applications) can target it for revert.
-    yield { type: 'user', uuid: userMessageId, timestamp: userTimestamp } as SDKMessage
-
-    // Snapshot workspace before processing — attach to user message for revert support
+    // Snapshot workspace before processing — attach to user message for revert support.
+    // This must happen before yielding the accepted user event (#195): hosts persist
+    // that event immediately, and the durable record must keep the same snapshot
+    // metadata as the final checkpoint did before early persistence existed.
     if (this.snapshotEngine) {
       try {
         const beforeHash = await this.snapshotEngine.track()
@@ -324,6 +335,9 @@ export class QueryEngine {
         // non-fatal — snapshot tracking is best-effort
       }
     }
+
+    // Emit the user message id so callers (e.g. host applications) can target it for revert.
+    yield { type: 'user', uuid: userMessageId, timestamp: userTimestamp } as SDKMessage
 
     // Build static prompt parts once per query; the date block is re-rendered per turn.
     const promptParts = await buildSystemPromptParts(this.config)
@@ -379,8 +393,12 @@ export class QueryEngine {
       }
     }
 
+    let aborted = false
     while (turnsRemaining > 0) {
-      if (this.config.abortSignal?.aborted) break
+      if (this.config.abortSignal?.aborted) {
+        aborted = true
+        break
+      }
 
       systemPrompt = renderSystemPrompt(promptParts)
 
@@ -443,12 +461,22 @@ export class QueryEngine {
         // The normalized provider view never replaces history — not even
         // when normalization merged same-role messages or dropped orphaned
         // tool results (e.g. resumed or externally-appended transcripts).
-        applyImageStripPlan(this.messages, bodySizeResult.strippedBlocks)
+        const imageStripChanges = applyImageStripPlan(this.messages, bodySizeResult.strippedBlocks)
+        // Expose detached replacement records: mutating a host-facing warning
+        // must never alter the in-memory transcript or provider request objects.
+        const publicStripChanges = imageStripChanges.map((change) => ({
+          messageId: change.messageId,
+          blockIndex: change.blockIndex,
+          ...(change.subIndex !== undefined ? { subIndex: change.subIndex } : {}),
+          replacement: { ...change.replacement },
+        }))
         yield {
           type: 'system',
           subtype: 'warning',
           message: `Request body exceeded ${maxBodyBytes} byte limit. ${bodySizeResult.strippedCount} image(s) removed from older messages.`,
-        } as any
+          imageStripMessageIds: [...new Set(imageStripChanges.map((change) => change.messageId))],
+          imageStripChanges: publicStripChanges,
+        } as SDKMessage
       }
 
       // Inject current todos snapshot as a system-reminder at turn boundary.
@@ -797,17 +825,20 @@ export class QueryEngine {
     await this.executeHooks('SessionEnd')
 
     // Yield enriched final result
-    const endSubtype = budgetExceeded
-      ? 'error_max_budget_usd'
-      : turnsRemaining <= 0
-        ? 'error_max_turns'
-        : 'success'
+    const endSubtype = aborted
+      ? 'error_during_execution'
+      : budgetExceeded
+        ? 'error_max_budget_usd'
+        : turnsRemaining <= 0
+          ? 'error_max_turns'
+          : 'success'
 
     yield {
       type: 'result',
       subtype: endSubtype,
       session_id: this.sessionId,
       is_error: endSubtype !== 'success',
+      ...(aborted ? { errors: ['Query aborted'] } : {}),
       num_turns: this.turnCount,
       total_cost_usd: this.totalCost,
       duration_api_ms: Math.round(this.apiTimeMs),

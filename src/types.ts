@@ -85,6 +85,12 @@ export interface SDKUserMessage {
   uuid: string
   /** When the message entered engine history — identical to the history message's timestamp. */
   timestamp: string
+  /** True when the accepted input was durably checkpointed before model work started. */
+  persisted?: boolean
+  /** Checkpoint operation receipt for the durable accepted input, when persistence is enabled. */
+  operationId?: string
+  /** Session revision written by that checkpoint. */
+  revision?: number
 }
 
 export interface SDKAssistantMessage {
@@ -197,11 +203,29 @@ export interface SDKCompactBoundaryMessage {
   summary?: string
 }
 
+/** One image-to-text replacement performed by request-size stripping. */
+export interface SDKImageStripChange {
+  messageId: string
+  /** Index in the containing message's content array. */
+  blockIndex: number
+  /** Present for an image nested inside a tool_result block's content array. */
+  subIndex?: number
+  replacement: { type: 'text'; text: string }
+}
+
 /** Non-fatal warning during agent execution (e.g. images stripped because model doesn't support them). */
 export interface SDKWarningMessage {
   type: 'system'
   subtype: 'warning'
   message: string
+  /**
+   * Present on request-size image-strip warnings: transcript message IDs whose
+   * image blocks were replaced with text placeholders in memory (#195 review).
+   * The replacement is persisted before the next provider request starts.
+   */
+  imageStripMessageIds?: string[]
+  /** Exact block replacements applied by image stripping (preserves other text). */
+  imageStripChanges?: SDKImageStripChange[]
 }
 
 /** Streaming events emitted during auto-compaction. */

@@ -33,6 +33,7 @@ import type {
   McpServerConfig,
   AgentInput,
   TokenUsage,
+  SDKImageStripChange,
 } from './types.js'
 import { QueryEngine } from './engine.js'
 import { resolveAgent } from './resolve-agent.js'
@@ -41,11 +42,13 @@ import { acquireMCPConnection } from './mcp/pool.js'
 import { isSdkServerConfig } from './sdk-mcp-server.js'
 import { resolveTransportKind } from './mcp/client.js'
 import { adaptToDiagnosticsSink, createDiagnosticsSink, sanitizeLogField, stableErrorType, type DiagnosticsSink } from './utils/diagnostics.js'
-import { WriteCoordinator } from './store/coordinator.js'
+import { CoordinatorUnknownError, WriteCoordinator } from './store/coordinator.js'
 import { CommittedMessageIndex } from './store/index-map.js'
 import { prepareOperation } from './store/prepare.js'
 import { planAndCommitCompact } from './store/compact-commit.js'
-import type { NewRecord, SessionOwnership, PreparedOperation, OperationReceipt } from './store/types.js'
+import { buildReviseContext } from './store/session-manager.js'
+import { canonicalJSON } from './store/fingerprint.js'
+import type { MessageRecord, NewRecord, SessionOwnership, PreparedOperation, OperationReceipt } from './store/types.js'
 import { OwnershipMismatchError, SessionConflictError, SessionNotFoundError, SessionCloseTimeoutError, type CheckpointCompletion } from './store/errors.js'
 import type { SessionMetadata } from './session.js'
 import { SnapshotEngine } from './snapshot/index.js'
@@ -54,7 +57,7 @@ import { createHookRegistry, type HookRegistry, type HookEvent, type HookInput, 
 import { loadSkillsFromFilesystem, SkillRegistry, defaultRegistry, registerSkill as registryRegisterSkill, unregisterSkill as registryUnregisterSkill } from './skills/index.js'
 import type { SkillDefinition } from './skills/types.js'
 import { createProvider, type LLMProvider, type ApiType } from './providers/index.js'
-import type { NormalizedMessageParam } from './providers/types.js'
+import type { NormalizedContentBlock, NormalizedMessageParam } from './providers/types.js'
 import { DEFAULT_MAX_TOKENS } from './engine.js'
 import { type AutoCompactState } from './utils/compact.js'
 import { compactMessagesStream } from './compact-messages.js'
@@ -265,6 +268,24 @@ export class Agent {
   private v4Registered = false
   /** R16：在途 checkpoint prepared——close 超时时作为恢复句柄暴露（query/retry 同一操作）。 */
   private inFlightCheckpointPrepared?: PreparedOperation
+  /** #195 review: full accepted-input operation (register + checkpoint); close tracks this same entry. */
+  private pendingAcceptedInput?: {
+    promise: Promise<OperationReceipt | undefined>
+    attempt: { prepared?: PreparedOperation }
+  }
+  /** True when local rollback history must be replaced from durable store before the next operation. */
+  private historyResyncRequired = false
+  /**
+   * Prepared handles whose commit outcome was unknown. Handles stay tracked even
+   * after a not-committed query because the host may still retry the exact handle
+   * later; store CAS prevents a stale retry from overwriting a newer revision.
+   */
+  private readonly pendingUnknownWrites: Array<{
+    operationId: string
+    kind: PreparedOperation['kind']
+    /** CAS premise for transcript operations; omitted for premise-free register. */
+    expectedRevision?: number | null
+  }> = []
 
   /** Per-agent skill registry: defaultRegistry (programmatic) as base + own filesystem overlay. */
   readonly skillRegistry = new SkillRegistry(defaultRegistry)
@@ -812,6 +833,10 @@ export class Agent {
       diagnostics: this.sink,
     })
 
+    // Resolve any prior unknown commits (including host-retried handles) or
+    // pending durable history reload before issuing another model request.
+    await this.syncSessionStateBeforeWrite()
+
     // Sync from previous engine — external modifications (e.g. revert)
     // may have changed engine.messages without updating this.history
     if (this.currentEngine) {
@@ -861,6 +886,8 @@ export class Agent {
     }
 
     // Run the engine (try/finally ensures persistence even on abort)
+    const preSubmitSnapshot = engine.snapshot()
+    let skipFinalPersistence = false
     let inFlightError: unknown
     try {
       for await (const event of engine.submitMessage(input)) {
@@ -876,13 +903,56 @@ export class Agent {
           // write. Blocked or immediately-aborted queries never reach this
           // point, so they leave no register-only empty row (the old
           // persistCheckpoint invariant). Idempotent via v4Registered.
-          await this.ensureV4Registered()
+          let receipt: OperationReceipt | undefined
+          try {
+            // #195: persist the accepted user message immediately instead of
+            // waiting for the final checkpoint after a long query. Track the
+            // ENTIRE lifecycle (initial register + loadSession/prepare/commit)
+            // in one shared entry from before register starts, and keep the
+            // pending prefix local until the checkpoint resolves so close()
+            // never sees or re-checkpoints an unconfirmed input.
+            const acceptedHistory = engine.getMessages()
+            const attempt: { prepared?: PreparedOperation } = {}
+            const acceptedInputWrite = (async () => {
+              await this.ensureV4Registered()
+              return this.persistCheckpoint(attempt, acceptedHistory)
+            })()
+            const pendingEntry = { promise: acceptedInputWrite, attempt }
+            this.pendingAcceptedInput = pendingEntry
+            try {
+              receipt = await acceptedInputWrite
+              this.history = acceptedHistory
+            } finally {
+              if (this.pendingAcceptedInput === pendingEntry) {
+                this.pendingAcceptedInput = undefined
+              }
+            }
+          } catch (error) {
+            // #195 review P1: the user event was never exposed to the host.
+            // Roll back engine + Agent history to the pre-submit state and skip
+            // the final checkpoint so neither finally, close(), nor the next
+            // query can implicitly commit this unconfirmed input under a new
+            // operationId. A CoordinatorUnknownError still carries its original
+            // `prepared` for explicit query/retry recovery by the host.
+            skipFinalPersistence = true
+            this.trackUnknownOperation(error)
+            engine.restore(preSubmitSnapshot)
+            this.history = engine.getMessages()
+            throw error
+          }
           this.messageLog.push({
             type: 'user',
             message: { role: 'user', content: input },
             uuid: event.uuid,
             timestamp: event.timestamp,
           })
+          yield {
+            ...event,
+            persisted: receipt !== undefined,
+            ...(receipt?.operationId !== undefined ? { operationId: receipt.operationId } : {}),
+            ...(receipt?.revision !== undefined ? { revision: receipt.revision } : {}),
+          }
+          continue
         } else if (event.type === 'assistant') {
           event.session_id = this.sid
           this.messageLog.push({
@@ -891,6 +961,44 @@ export class Agent {
             uuid: event.uuid,
             timestamp: event.timestamp,
           })
+        } else if (
+          event.type === 'system'
+          && event.subtype === 'warning'
+          && event.imageStripChanges?.length
+        ) {
+          // #195 review P2: the engine has replaced images with request-size
+          // placeholders but has not called the provider yet. Persist those
+          // explicit replacements now; if fencing rejects the write, abort the
+          // query rather than running a model request against content whose
+          // durable form still differs.
+          try {
+            await this.persistImageStripRevisions(event.imageStripChanges ?? [])
+          } catch (error) {
+            // The engine may have compacted and stripped before this explicit
+            // revision failed. Never leave the unpersisted summary pair or a
+            // half-applied in-memory context where close() / the next query can
+            // checkpoint it as ordinary messages: restore the latest durable
+            // store context (which also includes any revisions that DID land).
+            skipFinalPersistence = true
+            this.trackUnknownOperation(error)
+            let restored = false
+            if (this.v4store) {
+              try {
+                await this.syncSessionStateBeforeWrite(true)
+                engine.restore({ ...engine.snapshot(), messages: this.history })
+                this.history = engine.getMessages()
+                restored = true
+              } catch {
+                // Fall through to the pre-submit in-memory snapshot below.
+              }
+            }
+            if (!restored) {
+              engine.restore(preSubmitSnapshot)
+              this.history = engine.getMessages()
+              this.historyResyncRequired = true
+            }
+            throw error
+          }
         }
 
         yield event
@@ -904,25 +1012,27 @@ export class Agent {
       this.lastInputTokens = engineState.lastInputTokens
       this.lastOutputTokens = engineState.lastOutputTokens
 
-      try {
-        // 评审 R1/R12：引擎全部自动压缩的原文快照 → 依次提交 §4.2 compact 操作
-        // （post = 下一快照 ?? 当前 history——不依长度猜测；兼容缺该方法的旧引擎 mock）
-        const captures = typeof engine.consumePreCompactCaptures === 'function'
-          ? engine.consumePreCompactCaptures()
-          : []
-        for (let idx = 0; idx < captures.length; idx++) {
-          const postState = captures[idx + 1] ?? this.history
-          await this.commitCompactOperation(captures[idx]!, postState)
-        }
-        await this.persistCheckpoint()
-      } catch (saveErr) {
-        if (inFlightError) {
-          // spec §7 masking guard: the original error always wins; the
-          // checkpoint failure is logged, never thrown over it.
-          this.sink.error('[session] checkpoint failed (original error preserved)',
-            { errorType: stableErrorType(saveErr) }, saveErr)
-        } else {
-          throw saveErr
+      if (!skipFinalPersistence) {
+        try {
+          // 评审 R1/R12：引擎全部自动压缩的原文快照 → 依次提交 §4.2 compact 操作
+          // （post = 下一快照 ?? 当前 history——不依长度猜测；兼容缺该方法的旧引擎 mock）
+          const captures = typeof engine.consumePreCompactCaptures === 'function'
+            ? engine.consumePreCompactCaptures()
+            : []
+          for (let idx = 0; idx < captures.length; idx++) {
+            const postState = captures[idx + 1] ?? this.history
+            await this.commitCompactOperation(captures[idx]!, postState)
+          }
+          await this.persistCheckpoint()
+        } catch (saveErr) {
+          if (inFlightError) {
+            // spec §7 masking guard: the original error always wins; the
+            // checkpoint failure is logged, never thrown over it.
+            this.sink.error('[session] checkpoint failed (original error preserved)',
+              { errorType: stableErrorType(saveErr) }, saveErr)
+          } else {
+            throw saveErr
+          }
         }
       }
     }
@@ -1045,7 +1155,9 @@ export class Agent {
    */
   async getMessageHistory(): Promise<NormalizedMessageParam[]> {
     await this.setupDone
-    return [...this.history]
+    // Deep copy: callers may reorder or mutate blocks; that must never mutate
+    // the live engine transcript in place (#195 review P1).
+    return structuredClone(this.history)
   }
 
   /**
@@ -1090,6 +1202,148 @@ export class Agent {
     this.sessionRevision = this.v4Revision
   }
 
+  private trackUnknownOperation(error: unknown): void {
+    if (!(error instanceof CoordinatorUnknownError)) return
+    const prepared = error.prepared
+    if (this.pendingUnknownWrites.some((item) => item.operationId === prepared.operationId)) return
+    // Keep only lightweight metadata, never the full input payload.
+    this.pendingUnknownWrites.push({
+      operationId: prepared.operationId,
+      kind: prepared.kind,
+      ...('expectedRevision' in prepared ? { expectedRevision: prepared.expectedRevision } : {}),
+    })
+  }
+
+  private removeUnknownWriteRef(operationId: string): void {
+    const index = this.pendingUnknownWrites.findIndex((item) => item.operationId === operationId)
+    if (index >= 0) this.pendingUnknownWrites.splice(index, 1)
+  }
+
+  /**
+   * Shared pre-operation guard for query(), compactStream() and close():
+   * - Recheck tracked unknown operationIds. Once a receipt exists, reload only
+   *   if store revision matches that receipt, removing the ref after reload.
+   * - Receipt === null handles remain retryable by the host at the SAME premise
+   *   revision, and are pruned only once LOCAL v4Revision exceeds expectedRevision
+   *   (so a commit landing between query() and loadSession() is never mistaken for
+   *   premise expiry). Any remaining version jump re-checks our original receipts
+   *   before falling back to SessionConflictError for unrelated external writes.
+   * - An uncommitted first register with no session row is a legal unregistered
+   *   initial state: drop that handle and let the next explicit input register.
+   */
+  private async syncSessionStateBeforeWrite(forceDurableReload = false): Promise<void> {
+    if (this.pendingUnknownWrites.length === 0 && !this.historyResyncRequired && !forceDurableReload) return
+    if (!this.v4store || !this.v4coordinator) {
+      if (this.historyResyncRequired) throw new Error('Cannot resync session history without a store')
+      return
+    }
+    const store = this.v4store
+    const coordinator = this.v4coordinator
+    let reloaded = false
+
+    for (const ref of [...this.pendingUnknownWrites]) {
+      const receipt = await coordinator.query(this.sid, ref.operationId)
+      if (receipt !== null) {
+        if (await this.applyConfirmedReceipt(receipt)) reloaded = true
+        this.removeUnknownWriteRef(ref.operationId)
+        continue
+      }
+
+      const handleState = await store.loadSession(this.sid)
+      if (!handleState) {
+        if (ref.kind === 'register' && !this.v4Registered && this.v4Revision === 0) {
+          this.removeUnknownWriteRef(ref.operationId)
+          continue
+        }
+        throw new SessionNotFoundError(this.sid)
+      }
+      if (typeof ref.expectedRevision === 'number' && this.v4Revision > ref.expectedRevision) {
+        this.removeUnknownWriteRef(ref.operationId)
+      }
+    }
+
+    let state = await store.loadSession(this.sid)
+    if (!state) {
+      // Initial register was confirmed not committed and session was never created.
+      if (!this.v4Registered && this.v4Revision === 0 && this.pendingUnknownWrites.length === 0) return
+      throw new SessionNotFoundError(this.sid)
+    }
+    if (state.revision !== this.v4Revision) {
+      // A tracked operation may have committed between query() and loadSession().
+      // Recheck by its original operationId and adopt ONLY confirmed own receipts.
+      for (const ref of [...this.pendingUnknownWrites]) {
+        const receipt = await coordinator.query(this.sid, ref.operationId)
+        if (receipt === null) continue
+        const reloadedContext = await this.applyConfirmedReceipt(receipt)
+        this.removeUnknownWriteRef(ref.operationId)
+        if (reloadedContext) {
+          reloaded = true
+          const refreshed = await store.loadSession(this.sid)
+          if (!refreshed) throw new SessionNotFoundError(this.sid)
+          state = refreshed
+          if (state.revision === this.v4Revision) break
+        }
+      }
+    }
+    if (state.revision !== this.v4Revision) {
+      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+    }
+    // Revision equality is verified above. At revision 0, a materialized branch
+    // can still be new to us (e.g. importLegacySession defaults to revision 0 into
+    // a register-only row); reload it safely rather than running on empty history.
+    const hasUnsyncedRev0Branch = state.revision === 0 && state.branches.length > 0
+    if (!reloaded && (forceDurableReload || this.historyResyncRequired || hasUnsyncedRev0Branch)) {
+      await this.loadVerifiedDurableContext(state.revision)
+    }
+  }
+
+  /**
+   * Apply a confirmed operation receipt to local state. Only receipts carrying a
+   * transcript revision may load/claim context version; a versionless register
+   * receipt merely confirms registration and removes the pending ref so that a
+   * subsequent own checkpoint receipt (or the final store-revision equality
+   * check) decides the transcript state.
+   */
+  private async applyConfirmedReceipt(receipt: OperationReceipt): Promise<boolean> {
+    if (receipt.revision !== undefined) {
+      await this.loadVerifiedDurableContext(receipt.revision)
+      return true
+    }
+    if (receipt.kind === 'register') {
+      this.v4Registered = true
+      // Keep resync pending until a verified durable context+index reload
+      // succeeds; otherwise a transient read failure would make retries skip
+      // rev0 imported history.
+      this.historyResyncRequired = true
+    }
+    return false
+  }
+
+  private async loadVerifiedDurableContext(expectedRevision: number): Promise<void> {
+    const store = this.v4store
+    if (!store) throw new Error('Cannot resync session history without a store')
+    const state = await store.loadSession(this.sid)
+    if (!state) throw new SessionNotFoundError(this.sid)
+    if (state.revision !== expectedRevision) {
+      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+    }
+    // Complete all reads before mutating in-memory cursor/index state.
+    const durableHistory = state.branches.length > 0
+      ? await store.loadContext(this.sid, state.currentBranchId)
+      : []
+    const rebuiltIndex = await CommittedMessageIndex.rebuild(
+      store, this.sid, state.currentBranchId || 'b1',
+    )
+    this.history = durableHistory
+    this.v4Index = rebuiltIndex
+    this.v4Revision = state.revision
+    this.sessionRevision = state.revision
+    this.historyResyncRequired = false
+    // Invalidate atomically with installing history: even if a later sync read
+    // fails, the next query must build from restored history, never the old engine.
+    this.currentEngine = null
+  }
+
   /**
    * Self-register the session row before the first write (spec §2.3) —
    * idempotent via v4Registered. query() calls this on the first 'user' event
@@ -1109,13 +1363,129 @@ export class Agent {
   }
 
   /**
+   * Explicitly revise ONLY the message IDs that the engine marked as modified
+   * by request-size image stripping (issue #195 review P2). Never run a broad
+   * content diff here: engine context pruning (`pruneMessages`) and caller
+   * mutations are not user edits to committed history. Each revision keeps the
+   * original id/timestamp/_snapshot and replaces the effective context entry
+   * in place via buildReviseContext.
+   */
+  private async persistImageStripRevisions(
+    changes: readonly SDKImageStripChange[],
+  ): Promise<void> {
+    if (this.cfg.persistSession === false) return
+    if (!this.v4store || !this.v4coordinator || !this.v4Index || changes.length === 0) return
+    const requestedIds = new Set(changes.map((change) => change.messageId))
+
+    const initialState = await this.v4store.loadSession(this.sid)
+    if (!initialState || !initialState.currentBranchId) return
+    const initialBranch = initialState.branches.find((b) => b.branchId === initialState.currentBranchId)
+    if (!initialBranch || initialBranch.effective.length === 0) return
+    const effectiveRecords = await this.v4store.loadRecords(this.sid, initialBranch.effective)
+    const committedTargetIds: string[] = []
+    for (const record of effectiveRecords) {
+      if (record !== null && requestedIds.has(record.messageId)) {
+        committedTargetIds.push(record.messageId)
+      }
+    }
+
+    for (const messageId of committedTargetIds) {
+      // Reload after each own revision so the next contextUpdate is computed
+      // from the latest branch context / effective record ids.
+      const state = await this.v4store.loadSession(this.sid)
+      if (!state || !state.currentBranchId) return
+      if (state.revision !== this.v4Revision) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      const branch = state.branches.find((b) => b.branchId === state.currentBranchId)
+      if (!branch) continue
+      const records = await this.v4store.loadRecords(this.sid, branch.records)
+      const recordMap = new Map<string, MessageRecord>()
+      for (const record of records) {
+        if (record !== null) recordMap.set(record.recordId, record)
+      }
+      const currentRecordId = branch.effective.find(
+        (rid) => recordMap.get(rid)?.messageId === messageId,
+      )
+      if (currentRecordId === undefined) continue
+      const currentEffectiveRecord = recordMap.get(currentRecordId)
+      if (!currentEffectiveRecord) continue
+
+      // Build from the COMMITTED message and apply only the engine-reported
+      // image replacements — never write mutable in-memory text or metadata.
+      const revisedMessage = structuredClone(currentEffectiveRecord.message)
+      let content = revisedMessage.content
+      if (Array.isArray(content)) {
+        for (const change of changes) {
+          if (change.messageId !== messageId) continue
+          const targetBlock: NormalizedContentBlock | undefined = content[change.blockIndex]
+          if (change.subIndex !== undefined) {
+            if (
+              targetBlock !== undefined
+              && typeof targetBlock !== 'string'
+              && targetBlock.type === 'tool_result'
+              && Array.isArray(targetBlock.content)
+            ) {
+              const subBlock = targetBlock.content[change.subIndex] as { type?: unknown } | undefined
+              if (subBlock?.type !== 'image') continue
+              const nextContent: NormalizedContentBlock[] = [...content]
+              const nextSubContent = [...targetBlock.content]
+              nextSubContent[change.subIndex] = change.replacement
+              nextContent[change.blockIndex] = { ...targetBlock, content: nextSubContent }
+              content = nextContent
+            }
+          } else if (targetBlock?.type === 'image') {
+            // Verify the COMMITTED slot still holds an image — never overwrite
+            // user text at a position shifted by caller block reordering.
+            const nextContent: NormalizedContentBlock[] = [...content]
+            nextContent[change.blockIndex] = change.replacement
+            content = nextContent
+          }
+        }
+        revisedMessage.content = content
+      }
+
+      // Idempotence guard: an already-applied revision is a no-op.
+      if (canonicalJSON(currentEffectiveRecord.message.content) === canonicalJSON(revisedMessage.content)) {
+        continue
+      }
+      const newRecord: NewRecord = {
+        recordId: crypto.randomUUID(),
+        message: revisedMessage,
+        actor: { kind: 'main' },
+      }
+      const contextUpdate = buildReviseContext(
+        branch, currentRecordId, newRecord.recordId, messageId, recordMap,
+      )
+      const receipt = await this.v4coordinator.execute(this.sid, {
+        kind: 'revise',
+        expectedRevision: this.v4Revision,
+        changeSet: {
+          kind: 'revise',
+          branchId: branch.branchId,
+          messageId,
+          newRecord,
+          contextUpdate,
+        },
+      })
+      this.v4Index.apply([newRecord])
+      this.v4Revision = receipt.revision ?? this.v4Revision
+      this.sessionRevision = this.v4Revision
+    }
+  }
+
+  /**
    * Persist the current history as a session checkpoint (v4, issue #131 P3):
    * WriteCoordinator + CommittedMessageIndex incremental diff. Without a
    * store the agent is ephemeral (no persistence). Conflicts propagate;
    * query() masks behind any in-flight error.
    */
-  private async persistCheckpoint(attempt?: { prepared?: PreparedOperation }): Promise<OperationReceipt | undefined> {
-    if (this.cfg.persistSession === false || this.history.length === 0) return
+  private async persistCheckpoint(
+    attempt?: { prepared?: PreparedOperation },
+    historyOverride?: readonly NormalizedMessageParam[],
+  ): Promise<OperationReceipt | undefined> {
+    const history = historyOverride ?? this.history
+    if (this.cfg.persistSession === false || history.length === 0) return
 
     // ── v4 path (issue #131 P3): WriteCoordinator + CommittedMessageIndex ──
     if (this.v4store && this.v4coordinator) {
@@ -1139,8 +1509,9 @@ export class Agent {
           throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
         }
       }
-      // Incremental diff → only new records
-      const newRecords = this.v4Index.diff(this.history, (message) => ({
+      // Incremental diff → only new records (committed message content is
+      // never implicitly revised here; image strips are handled explicitly).
+      const newRecords = this.v4Index.diff(history, (message) => ({
         recordId: crypto.randomUUID(),
         message,
         actor: { kind: 'main' },
@@ -1205,6 +1576,7 @@ export class Agent {
    */
   async *compactStream(opts?: { protectedQueries?: number; toolProtectedQueries?: number }): AsyncGenerator<SDKCompactMessage> {
     await this.setupDone
+    await this.syncSessionStateBeforeWrite()
     await this.executeHooks('PreCompact')
     let pre: NormalizedMessageParam[] | undefined
     let compacted = false
@@ -1409,37 +1781,54 @@ export class Agent {
     }
 
     const timeoutMs = this.cfg.sessionCloseTimeoutMs ?? 5000
-    if (timeoutMs === 0) return
-    if (this.cfg.persistSession === false || this.history.length === 0) return
+    if (timeoutMs === 0 || this.cfg.persistSession === false) return
 
-    // v4 §8.2（评审 R9）：close 等待写入完成——失败/超时向宿主暴露，不吞。
-    // checkpoint 失败原样传播（含 CoordinatorUnknownError——携带原 prepared 供
-    // query/retry 恢复）；超时抛 SessionCloseTimeoutError（写入可能仍在后台落盘：
-    // 先 query 回执再决定重试，不盲目重发）。
+    const pendingInput = this.pendingAcceptedInput
+    if (
+      !pendingInput
+      && this.history.length === 0
+      && this.pendingUnknownWrites.length === 0
+      && !this.historyResyncRequired
+    ) return
+
     let timerHandle: ReturnType<typeof setTimeout> | undefined
-    // R22/R26：completion 句柄——追踪整个 checkpoint 生命周期（含「超时时尚未
-    // prepare、之后仍会 prepare+提交」的场景）。R26：恢复句柄绑定**本次**尝试的
-    // lifecycle 持有者——本次未 prepare 时绝不携带任何历史操作句柄（防串号。
     const attempt: { prepared?: PreparedOperation } = {}
-    const checkpoint = this.persistCheckpoint(attempt)
+    // Track the shared input attempt from register through checkpoint, reading
+    // its latest prepared at timeout/completion time (it may be prepared after
+    // close started while loadSession/register was still pending).
+    const checkpoint: Promise<OperationReceipt | undefined> = pendingInput
+      ? pendingInput.promise
+      : (async () => {
+          await this.syncSessionStateBeforeWrite()
+          return this.persistCheckpoint(attempt)
+        })()
     const completion: Promise<CheckpointCompletion> = checkpoint.then(
-      (receipt) => ({ status: 'committed' as const, receipt, prepared: attempt.prepared }),
-      (error: unknown) => ({ status: 'failed' as const, error, prepared: attempt.prepared }),
+      (receipt) => ({
+        status: 'committed' as const,
+        receipt,
+        prepared: pendingInput ? pendingInput.attempt.prepared : attempt.prepared,
+      }),
+      (error: unknown) => ({
+        status: 'failed' as const,
+        error,
+        prepared: pendingInput ? pendingInput.attempt.prepared : attempt.prepared,
+      }),
     )
     const timer = new Promise<never>((_, reject) => {
       timerHandle = setTimeout(
-        () => reject(new SessionCloseTimeoutError(this.sid, timeoutMs, this.inFlightCheckpointPrepared, completion)),
+        () => reject(new SessionCloseTimeoutError(
+          this.sid,
+          timeoutMs,
+          pendingInput ? pendingInput.attempt.prepared : this.inFlightCheckpointPrepared,
+          completion,
+        )),
         timeoutMs,
       )
     })
     try {
       await Promise.race([checkpoint, timer])
     } finally {
-      // PR review P2: a ref'd timer that lost the race would keep the Node
-      // process (and repeated close() calls) alive until it fired.
       clearTimeout(timerHandle)
-      // Timer won → the checkpoint may still reject later; never unhandled
-      //（completion 已挂 onRejected——此 catch 为二重保险）。
       checkpoint.catch(() => {})
     }
   }
