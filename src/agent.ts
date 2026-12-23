@@ -1244,9 +1244,8 @@ export class Agent {
     for (const ref of [...this.pendingUnknownWrites]) {
       const receipt = await coordinator.query(this.sid, ref.operationId)
       if (receipt !== null) {
-        await this.loadVerifiedDurableContext(receipt.revision ?? this.v4Revision)
+        if (await this.applyConfirmedReceipt(receipt)) reloaded = true
         this.removeUnknownWriteRef(ref.operationId)
-        reloaded = true
         continue
       }
 
@@ -1275,15 +1274,15 @@ export class Agent {
       for (const ref of [...this.pendingUnknownWrites]) {
         const receipt = await coordinator.query(this.sid, ref.operationId)
         if (receipt === null) continue
-        // Versionless receipts (e.g. register) prove no transcript revision:
-        // only fall back to our locally confirmed v4Revision, never state.revision.
-        await this.loadVerifiedDurableContext(receipt.revision ?? this.v4Revision)
+        const reloadedContext = await this.applyConfirmedReceipt(receipt)
         this.removeUnknownWriteRef(ref.operationId)
-        reloaded = true
-        const refreshed = await store.loadSession(this.sid)
-        if (!refreshed) throw new SessionNotFoundError(this.sid)
-        state = refreshed
-        if (state.revision === this.v4Revision) break
+        if (reloadedContext) {
+          reloaded = true
+          const refreshed = await store.loadSession(this.sid)
+          if (!refreshed) throw new SessionNotFoundError(this.sid)
+          state = refreshed
+          if (state.revision === this.v4Revision) break
+        }
       }
     }
     if (state.revision !== this.v4Revision) {
@@ -1292,6 +1291,22 @@ export class Agent {
     if (!reloaded && (forceDurableReload || this.historyResyncRequired)) {
       await this.loadVerifiedDurableContext(state.revision)
     }
+  }
+
+  /**
+   * Apply a confirmed operation receipt to local state. Only receipts carrying a
+   * transcript revision may load/claim context version; a versionless register
+   * receipt merely confirms registration and removes the pending ref so that a
+   * subsequent own checkpoint receipt (or the final store-revision equality
+   * check) decides the transcript state.
+   */
+  private async applyConfirmedReceipt(receipt: OperationReceipt): Promise<boolean> {
+    if (receipt.revision !== undefined) {
+      await this.loadVerifiedDurableContext(receipt.revision)
+      return true
+    }
+    if (receipt.kind === 'register') this.v4Registered = true
+    return false
   }
 
   private async loadVerifiedDurableContext(expectedRevision: number): Promise<void> {

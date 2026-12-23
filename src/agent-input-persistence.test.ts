@@ -1849,3 +1849,66 @@ describe('review round 10 regressions (issue #195)', () => {
     expect(context.filter((message) => textOf(message).includes('FRESH_SOLO_INPUT'))).toHaveLength(1)
   })
 })
+
+describe('review round 11 regressions (issue #195)', () => {
+  it('lets a versioned input receipt advance context after a delayed versionless register also completed', async () => {
+    const sessionId = 'late-register-then-checkpoint-unknown'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, textProvider((messages) => requests.push(messages)))
+
+    const originalCommit = store.commit.bind(store)
+    let holdRegister = true
+    let deferredRegister: (() => Promise<unknown>) | undefined
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (holdRegister && prepared.kind === 'register') {
+        holdRegister = false
+        deferredRegister = () => originalCommit(sid, prepared, opts)
+        throw new Error('initial register disconnected before commit')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    await expect(drain(agent, 'ROLLED_BACK_INPUT_X')).rejects.toThrow(CoordinatorUnknownError)
+
+    // Deliver the delayed register during query(Y)'s first loadSession (after
+    // its receipt check returned null, at still-revision 0).
+    const originalLoadSession = store.loadSession.bind(store)
+    let deliverRegisterOnLoad = true
+    store.loadSession = async (sid) => {
+      if (deliverRegisterOnLoad && deferredRegister) {
+        deliverRegisterOnLoad = false
+        await deferredRegister()
+      }
+      return originalLoadSession(sid)
+    }
+
+    // Then Y's own checkpoint commits to rev1, but its ACK is lost.
+    let dropYAck = true
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (dropYAck && prepared.kind === 'checkpoint') {
+        dropYAck = false
+        await originalCommit(sid, prepared, opts)
+        throw new Error('Y checkpoint committed but ack lost')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+
+    await expect(drain(agent, 'PERSISTED_Y_TEXT')).rejects.toThrow(CoordinatorUnknownError)
+    expect(deliverRegisterOnLoad).toBe(false)
+    store.commit = originalCommit
+    store.loadSession = originalLoadSession
+
+    await drain(agent, 'FOLLOWUP_Z_TEXT')
+    await agent.close()
+
+    const sent = JSON.stringify(requests.at(-1))
+    expect(sent.match(/PERSISTED_Y_TEXT/g)).toHaveLength(1)
+    expect(sent.indexOf('PERSISTED_Y_TEXT')).toBeLessThan(sent.lastIndexOf('FOLLOWUP_Z_TEXT'))
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    expect(context.filter((message) => textOf(message).includes('PERSISTED_Y_TEXT'))).toHaveLength(1)
+  })
+})
