@@ -267,6 +267,8 @@ export class Agent {
   private v4Registered = false
   /** R16：在途 checkpoint prepared——close 超时时作为恢复句柄暴露（query/retry 同一操作）。 */
   private inFlightCheckpointPrepared?: PreparedOperation
+  /** #195 review: the in-flight accepted-input checkpoint; close() must await this same operation. */
+  private pendingAcceptedInput?: Promise<OperationReceipt | undefined>
 
   /** Per-agent skill registry: defaultRegistry (programmatic) as base + own filesystem overlay. */
   readonly skillRegistry = new SkillRegistry(defaultRegistry)
@@ -864,7 +866,7 @@ export class Agent {
 
     // Run the engine (try/finally ensures persistence even on abort)
     const preSubmitSnapshot = engine.snapshot()
-    let inputSubmissionFailed = false
+    let skipFinalPersistence = false
     let inFlightError: unknown
     try {
       for await (const event of engine.submitMessage(input)) {
@@ -887,18 +889,28 @@ export class Agent {
             // waiting for the final checkpoint after a long query. The engine
             // has already accepted the input (hooks passed); its history now
             // contains the user message, so commit that prefix before any model
-            // or tool work starts. The final checkpoint later commits only the
-            // assistant/tool records that were not part of this prefix.
-            this.history = engine.getMessages()
-            receipt = await this.persistAcceptedInput()
+            // or tool work starts. Keep the pending prefix local until the
+            // checkpoint resolves: close() must not see or re-checkpoint an
+            // unconfirmed input under another operationId.
+            const acceptedHistory = engine.getMessages()
+            const acceptedInputWrite = this.persistAcceptedInput(acceptedHistory)
+            this.pendingAcceptedInput = acceptedInputWrite
+            try {
+              receipt = await acceptedInputWrite
+              this.history = acceptedHistory
+            } finally {
+              if (this.pendingAcceptedInput === acceptedInputWrite) {
+                this.pendingAcceptedInput = undefined
+              }
+            }
           } catch (error) {
             // #195 review P1: the user event was never exposed to the host.
             // Roll back engine + Agent history to the pre-submit state and skip
             // the final checkpoint so neither finally, close(), nor the next
-            // turn can implicitly commit this unconfirmed input under a new
+            // query can implicitly commit this unconfirmed input under a new
             // operationId. A CoordinatorUnknownError still carries its original
             // `prepared` for explicit query/retry recovery by the host.
-            inputSubmissionFailed = true
+            skipFinalPersistence = true
             engine.restore(preSubmitSnapshot)
             this.history = engine.getMessages()
             throw error
@@ -924,6 +936,22 @@ export class Agent {
             uuid: event.uuid,
             timestamp: event.timestamp,
           })
+        } else if (
+          event.type === 'system'
+          && event.subtype === 'warning'
+          && event.imageStripMessageIds?.length
+        ) {
+          // #195 review P2: the engine has replaced images with request-size
+          // placeholders but has not called the provider yet. Persist those
+          // explicit replacements now; if fencing rejects the write, abort the
+          // query rather than running a model request against content whose
+          // durable form still differs.
+          try {
+            await this.persistImageStripRevisions(event.imageStripMessageIds, engine.getMessages())
+          } catch (error) {
+            skipFinalPersistence = true
+            throw error
+          }
         }
 
         yield event
@@ -937,7 +965,7 @@ export class Agent {
       this.lastInputTokens = engineState.lastInputTokens
       this.lastOutputTokens = engineState.lastOutputTokens
 
-      if (!inputSubmissionFailed) {
+      if (!skipFinalPersistence) {
         try {
           // 评审 R1/R12：引擎全部自动压缩的原文快照 → 依次提交 §4.2 compact 操作
           // （post = 下一快照 ?? 当前 history——不依长度猜测；兼容缺该方法的旧引擎 mock）
@@ -1130,10 +1158,10 @@ export class Agent {
    * Returns the checkpoint receipt when durability is enabled, otherwise
    * undefined (ephemeral agent / persistence disabled).
    */
-  private async persistAcceptedInput(): Promise<OperationReceipt | undefined> {
-    if (this.cfg.persistSession === false) return undefined
-    if (!this.v4store || !this.v4coordinator) return undefined
-    return this.persistCheckpoint()
+  private async persistAcceptedInput(
+    acceptedHistory: readonly NormalizedMessageParam[],
+  ): Promise<OperationReceipt | undefined> {
+    return this.persistCheckpoint(undefined, acceptedHistory)
   }
 
   /**
@@ -1155,40 +1183,38 @@ export class Agent {
   }
 
   /**
-   * Explicitly revise already-committed messages whose content changed in
-   * memory after their early checkpoint (issue #195 review P2 — request-body
-   * image stripping replaces blocks with text placeholders while keeping the
-   * same message id). CommittedMessageIndex dedups by message id, so without
-   * this the stored context would keep the original image and resend it after
-   * resume. Each revision keeps the original id/timestamp/_snapshot and
-   * replaces the effective context entry in place via buildReviseContext.
+   * Explicitly revise ONLY the message IDs that the engine marked as modified
+   * by request-size image stripping (issue #195 review P2). Never run a broad
+   * content diff here: engine context pruning (`pruneMessages`) and caller
+   * mutations are not user edits to committed history. Each revision keeps the
+   * original id/timestamp/_snapshot and replaces the effective context entry
+   * in place via buildReviseContext.
    */
-  private async reviseModifiedCommittedMessages(): Promise<void> {
-    if (!this.v4store || !this.v4coordinator || !this.v4Index) return
+  private async persistImageStripRevisions(
+    messageIds: readonly string[],
+    currentHistory: readonly NormalizedMessageParam[],
+  ): Promise<void> {
+    if (!this.v4store || !this.v4coordinator || !this.v4Index || messageIds.length === 0) return
+    const requestedIds = new Set(messageIds)
+    const currentById = new Map<string, NormalizedMessageParam>()
+    for (const message of currentHistory) {
+      const id = (message as { id?: string }).id
+      if (id !== undefined && requestedIds.has(id)) currentById.set(id, message)
+    }
+
     const initialState = await this.v4store.loadSession(this.sid)
     if (!initialState || !initialState.currentBranchId) return
     const initialBranch = initialState.branches.find((b) => b.branchId === initialState.currentBranchId)
     if (!initialBranch || initialBranch.effective.length === 0) return
-
-    const currentById = new Map<string, NormalizedMessageParam>()
-    for (const message of this.history) {
-      const id = (message as { id?: string }).id
-      if (id !== undefined) currentById.set(id, message)
-    }
-
     const effectiveRecords = await this.v4store.loadRecords(this.sid, initialBranch.effective)
-    const changedMessageIds: string[] = []
+    const committedTargetIds: string[] = []
     for (const record of effectiveRecords) {
-      if (record === null) continue
-      const current = currentById.get(record.messageId)
-      if (current === undefined) continue
-      if (canonicalJSON(current.content) !== canonicalJSON(record.message.content)) {
-        changedMessageIds.push(record.messageId)
+      if (record !== null && currentById.has(record.messageId)) {
+        committedTargetIds.push(record.messageId)
       }
     }
-    if (changedMessageIds.length === 0) return
 
-    for (const messageId of changedMessageIds) {
+    for (const messageId of committedTargetIds) {
       // Reload after each own revision so the next contextUpdate is computed
       // from the latest branch context / effective record ids.
       const state = await this.v4store.loadSession(this.sid)
@@ -1208,6 +1234,12 @@ export class Agent {
       )
       const currentMessage = currentById.get(messageId)
       if (currentRecordId === undefined || currentMessage === undefined) continue
+      // Idempotence guard: an already-applied revision for the same target is
+      // a no-op; only write when the stored content actually differs.
+      const currentEffectiveRecord = recordMap.get(currentRecordId)
+      if (currentEffectiveRecord && canonicalJSON(currentEffectiveRecord.message.content) === canonicalJSON(currentMessage.content)) {
+        continue
+      }
       const newRecord: NewRecord = {
         recordId: crypto.randomUUID(),
         message: currentMessage,
@@ -1239,8 +1271,12 @@ export class Agent {
    * store the agent is ephemeral (no persistence). Conflicts propagate;
    * query() masks behind any in-flight error.
    */
-  private async persistCheckpoint(attempt?: { prepared?: PreparedOperation }): Promise<OperationReceipt | undefined> {
-    if (this.cfg.persistSession === false || this.history.length === 0) return
+  private async persistCheckpoint(
+    attempt?: { prepared?: PreparedOperation },
+    historyOverride?: readonly NormalizedMessageParam[],
+  ): Promise<OperationReceipt | undefined> {
+    const history = historyOverride ?? this.history
+    if (this.cfg.persistSession === false || history.length === 0) return
 
     // ── v4 path (issue #131 P3): WriteCoordinator + CommittedMessageIndex ──
     if (this.v4store && this.v4coordinator) {
@@ -1264,11 +1300,9 @@ export class Agent {
           throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
         }
       }
-      // Content-changed committed messages (e.g. image stripping) need an
-      // explicit revise before the id-only incremental diff below.
-      await this.reviseModifiedCommittedMessages()
-      // Incremental diff → only new records
-      const newRecords = this.v4Index.diff(this.history, (message) => ({
+      // Incremental diff → only new records (committed message content is
+      // never implicitly revised here; image strips are handled explicitly).
+      const newRecords = this.v4Index.diff(history, (message) => ({
         recordId: crypto.randomUUID(),
         message,
         actor: { kind: 'main' },
@@ -1534,6 +1568,14 @@ export class Agent {
       await this.cfg.snapshotEngine?.gc()
     } catch {
       // ignore
+    }
+
+    // #195 review P2: serialize with an in-flight accepted-input checkpoint.
+    // Never start a second checkpoint operation for the same input while the
+    // first write is still unconfirmed; if it rejects, close propagates that
+    // same failure without creating another operationId.
+    if (this.pendingAcceptedInput) {
+      await this.pendingAcceptedInput
     }
 
     const timeoutMs = this.cfg.sessionCloseTimeoutMs ?? 5000

@@ -5,7 +5,7 @@ import { CoordinatorUnknownError, WriteCoordinator } from './store/coordinator.j
 import { WriteNotAuthorizedError } from './store/errors.js'
 import type { OperationReceipt, PreparedOperation } from './store/types.js'
 import type { SnapshotEngine } from './snapshot/index.js'
-import type { AgentOptions, ContentBlockParam, SDKMessage, SDKUserMessage } from './types.js'
+import type { AgentOptions, ContentBlockParam, SDKMessage, SDKUserMessage, ToolDefinition } from './types.js'
 import type {
   CreateMessageParams,
   CreateMessageResponse,
@@ -365,5 +365,228 @@ describe('accepted input failure and mutation semantics (issue #195 review)', ()
     const branch = finalState.branches.find((item) => item.branchId === finalState.currentBranchId)!
     const effectiveRecords = await store.loadRecords(sessionId, branch.effective)
     expect(effectiveRecords.filter((record) => record?.messageId === userEvent.uuid)).toHaveLength(1)
+  })
+})
+
+class GatedFirstRetryCoordinator extends WriteCoordinator {
+  readonly attempts: PreparedOperation[] = []
+  readonly entered: Promise<void>
+  private readonly gate: Promise<void>
+  private signalEntered!: () => void
+  private releaseGate!: () => void
+
+  constructor(store: InMemorySessionStore) {
+    super({ store })
+    this.entered = new Promise((resolve) => { this.signalEntered = resolve })
+    this.gate = new Promise((resolve) => { this.releaseGate = resolve })
+  }
+
+  release(): void {
+    this.releaseGate()
+  }
+
+  override async retry(sessionId: string, prepared: PreparedOperation): Promise<OperationReceipt> {
+    this.attempts.push(prepared)
+    if (this.attempts.length === 1) {
+      this.signalEntered()
+      await this.gate
+      throw new CoordinatorUnknownError(sessionId, prepared, new Error('released into pre-write failure'))
+    }
+    return super.retry(sessionId, prepared)
+  }
+}
+
+function findToolResultContent(messages: NormalizedMessageParam[]): string | undefined {
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block.type === 'tool_result' && typeof block.content === 'string') return block.content
+    }
+  }
+  return undefined
+}
+
+describe('review round 3 regressions (issue #195)', () => {
+  it('persists the image-strip revision before model streaming so lease loss and resume never resend the image', async () => {
+    const sessionId = 'p2-strip-lease-loss'
+    const authA = { ownerId: 'executor-a', epoch: 1 }
+    const authB = { ownerId: 'executor-b', epoch: 2 }
+    const store = new InMemorySessionStore({ fencing: { initialAuth: authA } })
+    const coordinatorA = new WriteCoordinator({ store, fencing: { identity: authA } })
+    const firstRequests: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinatorA, sessionId, {
+      apiType: 'openai-completions',
+      maxRequestBodyBytes: 1024,
+    })
+    let firstStream = true
+    injectProvider(agent, {
+      apiType: 'openai-completions',
+      async createMessage(): Promise<CreateMessageResponse> {
+        throw new Error('not used')
+      },
+      async *createMessageStream(params: CreateMessageParams): AsyncGenerator<StreamChunk> {
+        firstRequests.push(params.messages)
+        if (firstStream) {
+          firstStream = false
+          yield { type: 'text', index: 0, delta: 'partial output' }
+          store.expireAuthorization()
+          throw new Error('lease expired during stream')
+        }
+        yield { type: 'text', index: 0, delta: 'should not be reached in first query' }
+        yield { type: 'done', index: -1 }
+      },
+    })
+    const imageInput: ContentBlockParam[] = [
+      { type: 'text', text: 'inspect before lease loss' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'B'.repeat(5000) } },
+    ]
+
+    const events: SDKMessage[] = []
+    let failure: unknown
+    try {
+      for await (const event of agent.query(imageInput)) events.push(event)
+    } catch (error) {
+      failure = error
+    }
+
+    expect(failure).toBeInstanceOf(WriteNotAuthorizedError)
+    const stripWarning = events.find((event) =>
+      event.type === 'system' && event.subtype === 'warning' && event.imageStripMessageIds?.length,
+    )
+    expect(stripWarning).toBeDefined()
+    expect(firstRequests).toHaveLength(1)
+    expect(hasImage(firstRequests[0]!)).toBe(false)
+
+    const persisted = await store.loadSession(sessionId)
+    if (!persisted) throw new Error('persisted session missing')
+    const persistedContext = await store.loadContext(sessionId, persisted.currentBranchId)
+    expect(persistedContext).toHaveLength(1)
+    expect(hasImage(persistedContext)).toBe(false)
+    expect(textOf(persistedContext[0]!)).toContain('removed to fit request size limit')
+
+    // New lease, default request-size limit, resume and continue.
+    store.refreshAuthorization(authB)
+    const resumed = makeAgent(store, new WriteCoordinator({ store, fencing: { identity: authB } }), sessionId, {
+      resume: sessionId,
+      apiType: 'openai-completions',
+    })
+    const resumeRequests: NormalizedMessageParam[][] = []
+    injectProvider(resumed, {
+      apiType: 'openai-completions',
+      async createMessage(): Promise<CreateMessageResponse> {
+        throw new Error('not used')
+      },
+      async *createMessageStream(params: CreateMessageParams): AsyncGenerator<StreamChunk> {
+        resumeRequests.push(params.messages)
+        yield { type: 'text', index: 0, delta: 'ok' }
+        yield { type: 'done', index: -1 }
+      },
+    })
+    await drain(resumed, 'continue')
+    expect(resumeRequests).toHaveLength(1)
+    expect(hasImage(resumeRequests[0]!)).toBe(false)
+  })
+
+  it('never writes engine context-pruned tool placeholders back into committed history', async () => {
+    const sessionId = 'prune-no-revision'
+    const longOutput = 'X'.repeat(20_001)
+    const bigTool: ToolDefinition = {
+      name: 'big-output-tool',
+      description: 'returns a large payload',
+      inputSchema: { type: 'object', properties: {} },
+      isReadOnly: () => true,
+      async call() {
+        return { type: 'tool_result', tool_use_id: '', content: longOutput }
+      },
+    }
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId, { customTools: [bigTool] })
+    let call = 0
+    injectProvider(agent, {
+      apiType: 'anthropic-messages',
+      async createMessage(): Promise<CreateMessageResponse> {
+        throw new Error('not used')
+      },
+      async *createMessageStream(): AsyncGenerator<StreamChunk> {
+        if (call++ === 0) {
+          yield { type: 'tool_use', index: 0, id: 'tu_big', name: 'big-output-tool', input: '{}' }
+        } else {
+          yield { type: 'text', index: 0, delta: 'done' }
+        }
+        yield { type: 'done', index: -1 }
+      },
+    })
+
+    for (let queryNumber = 1; queryNumber <= 5; queryNumber++) {
+      await drain(agent, `round ${queryNumber}`)
+    }
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    const history = await store.loadHistory(sessionId, state.currentBranchId)
+    expect(findToolResultContent(context)).toBe(longOutput)
+    expect(history.records.some((record) => findToolResultContent([record.message]) === longOutput)).toBe(true)
+    expect(history.records.some((record) => JSON.stringify(record.message).includes('[Old tool result content cleared]'))).toBe(false)
+  })
+
+  it('does not persist caller mutations of getMessageHistory objects during close()', async () => {
+    const sessionId = 'caller-mutation-no-revision'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, textProvider())
+    await drain(agent, 'original committed instruction')
+
+    const exposed = await agent.getMessageHistory()
+    const exposedUser = exposed.find((message) => message.role === 'user')
+    if (!exposedUser) throw new Error('user history missing')
+    exposedUser.content = 'mutated by caller after read'
+    await agent.close()
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const persistedContext = await store.loadContext(sessionId, state.currentBranchId)
+    expect(persistedContext.map(textOf)).toContain('original committed instruction')
+    expect(persistedContext.map(textOf)).not.toContain('mutated by caller after read')
+  })
+
+  it('serializes close() behind a pending first input checkpoint instead of writing a second operation', async () => {
+    const sessionId = 'concurrent-close-early-input'
+    const store = new InMemorySessionStore()
+    await seedUserMessage(sessionId, new WriteCoordinator({ store }), 'seed')
+    const coordinator = new GatedFirstRetryCoordinator(store)
+    let modelCalls = 0
+    const agent = makeAgent(store, coordinator, sessionId, { resume: sessionId })
+    injectProvider(agent, textProvider(() => { modelCalls++ }))
+
+    const queryRun = drain(agent, 'concurrent input')
+    await coordinator.entered
+    await agent.interrupt()
+    const closeRun = agent.close()
+    coordinator.release()
+
+    const [queryResult, closeResult] = await Promise.allSettled([queryRun, closeRun])
+    expect(queryResult.status).toBe('rejected')
+    expect(closeResult.status).toBe('rejected')
+    expect(coordinator.attempts).toHaveLength(1)
+    expect(modelCalls).toBe(0)
+    const failedOperationId = coordinator.attempts[0]!.operationId
+    expect(await coordinator.query(sessionId, failedOperationId)).toBeNull()
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    expect((await store.loadContext(sessionId, state.currentBranchId)).map(textOf)).toEqual(['seed'])
+
+    const reopened = makeAgent(store, new WriteCoordinator({ store }), sessionId, { resume: sessionId })
+    injectProvider(reopened, textProvider())
+    await drain(reopened, 'concurrent input')
+    const finalState = await store.loadSession(sessionId)
+    if (!finalState) throw new Error('final state missing')
+    expect((await store.loadContext(sessionId, finalState.currentBranchId))
+      .filter((message) => message.role === 'user')
+      .map(textOf)).toEqual(['seed', 'concurrent input'])
+    expect(await coordinator.query(sessionId, failedOperationId)).toBeNull()
   })
 })

@@ -208,6 +208,12 @@ export interface SDKWarningMessage {
   type: 'system'
   subtype: 'warning'
   message: string
+  /**
+   * Present on request-size image-strip warnings: transcript message IDs whose
+   * image blocks were replaced with text placeholders in memory (#195 review).
+   * The replacement is persisted before the next provider request starts.
+   */
+  imageStripMessageIds?: string[]
 }
 
 /** Streaming events emitted during auto-compaction. */

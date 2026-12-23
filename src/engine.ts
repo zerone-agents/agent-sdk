@@ -111,7 +111,8 @@ function toProviderTool(tool: ToolDefinition): NormalizedTool {
 function applyImageStripPlan(
   messages: NormalizedMessageParam[],
   plan: Array<{ target: any; replacement: any }>,
-): void {
+): string[] {
+  const modifiedMessageIds = new Set<string>()
   for (const { target, replacement } of plan) {
     for (let mi = 0; mi < messages.length; mi++) {
       const msg = messages[mi]
@@ -144,10 +145,13 @@ function applyImageStripPlan(
       if (changed) {
         // A block object lives in exactly one message — stop after applying.
         messages[mi] = { ...msg, content }
+        const messageId = (msg as { id?: string }).id
+        if (messageId !== undefined) modifiedMessageIds.add(messageId)
         break
       }
     }
   }
+  return [...modifiedMessageIds]
 }
 
 /**
@@ -446,12 +450,13 @@ export class QueryEngine {
         // The normalized provider view never replaces history — not even
         // when normalization merged same-role messages or dropped orphaned
         // tool results (e.g. resumed or externally-appended transcripts).
-        applyImageStripPlan(this.messages, bodySizeResult.strippedBlocks)
+        const modifiedMessageIds = applyImageStripPlan(this.messages, bodySizeResult.strippedBlocks)
         yield {
           type: 'system',
           subtype: 'warning',
           message: `Request body exceeded ${maxBodyBytes} byte limit. ${bodySizeResult.strippedCount} image(s) removed from older messages.`,
-        } as any
+          imageStripMessageIds: modifiedMessageIds,
+        } as SDKMessage
       }
 
       // Inject current todos snapshot as a system-reminder at turn boundary.
