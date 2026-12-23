@@ -78,6 +78,20 @@ describe('getCurrentDateBlock (issue #194)', () => {
     expect(block).toContain("Today's date: 2026-12-19 (UTC, UTC+00:00)")
   })
 
+  it('keeps the same offset across a DST transition local date via local-noon resolution', () => {
+    const morning = getCurrentDateBlock(new Date('2026-03-08T06:00:00Z'), 'America/New_York')
+    const noon = getCurrentDateBlock(new Date('2026-03-08T16:00:00Z'), 'America/New_York')
+    expect(morning).toBe(noon)
+    expect(morning).toContain("Today's date: 2026-03-08 (America/New_York, UTC-04:00)")
+  })
+
+  it('formats negative and half-hour offsets', () => {
+    expect(getCurrentDateBlock(new Date('2026-12-19T12:00:00Z'), 'America/New_York'))
+      .toContain('UTC-05:00')
+    expect(getCurrentDateBlock(new Date('2026-12-19T12:00:00Z'), 'Asia/Kolkata'))
+      .toContain('UTC+05:30')
+  })
+
   it('removes the old date line from environment context', async () => {
     const out = await getSystemContext(process.cwd(), 'test-model')
     expect(out).not.toContain("Today's date")

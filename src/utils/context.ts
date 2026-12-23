@@ -68,6 +68,22 @@ function normalizeUtcOffset(value: string): string {
   return value.replace(/^(GMT|UTC)/, 'UTC')
 }
 
+function offsetNameAt(instant: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    timeZoneName: 'longOffset',
+  }).formatToParts(instant)
+  return parts.find(p => p.type === 'timeZoneName')?.value ?? 'GMT'
+}
+
+function parseOffsetMinutes(value: string): number {
+  if (value === 'GMT' || value === 'UTC') return 0
+  const match = /^(?:GMT|UTC)([+-])(\d{2}):(\d{2})$/.exec(value)
+  if (!match) return 0
+  const sign = match[1] === '-' ? -1 : 1
+  return sign * (Number(match[2]) * 60 + Number(match[3]))
+}
+
 /**
  * Build the runtime <current_date> block.
  *
@@ -77,16 +93,27 @@ export function getCurrentDateBlock(
   now: Date = new Date(),
   timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
 ): string {
-  const parts = new Intl.DateTimeFormat('en-US', {
+  const dateParts = new Intl.DateTimeFormat('en-US', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-    timeZoneName: 'longOffset',
   }).formatToParts(now)
-  const get = (type: string) => parts.find(p => p.type === type)?.value ?? ''
+  const get = (type: string) => dateParts.find(p => p.type === type)?.value ?? ''
+  const year = Number(get('year'))
+  const month = Number(get('month'))
+  const day = Number(get('day'))
   const date = `${get('year')}-${get('month')}-${get('day')}`
-  const offset = normalizeUtcOffset(get('timeZoneName') || 'GMT')
+
+  // Resolve the offset at local noon of this local date, not at `now`.
+  // The block is therefore a pure function of (local date, timezone), so
+  // same-day turns stay byte-identical even on DST transition days.
+  const noonAsUtc = Date.UTC(year, month - 1, day, 12, 0, 0)
+  let noonInstant = noonAsUtc
+  for (let i = 0; i < 2; i++) {
+    noonInstant = noonAsUtc - parseOffsetMinutes(offsetNameAt(new Date(noonInstant), timeZone)) * 60_000
+  }
+  const offset = normalizeUtcOffset(offsetNameAt(new Date(noonInstant), timeZone))
 
   return [
     '<current_date>',

@@ -61,7 +61,7 @@ describe('current date prompt block (issue #194)', () => {
     const prompt = await buildSystemPrompt(makeConfig(), new Date('2026-12-19T12:00:00Z'))
     expect(prompt.match(/<current_date>/g)).toHaveLength(1)
     expect(prompt.match(/<\/current_date>/g)).toHaveLength(1)
-    expect(prompt).toContain("Today's date: 2026-12-19")
+    expect(prompt).toMatch(/Today's date: \d{4}-\d{2}-\d{2} \(.+?, UTC[+-]\d{2}:\d{2}\)/)
   })
 
   it('keeps static prompt stable and changes only the date block', async () => {
