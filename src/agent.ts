@@ -1224,8 +1224,10 @@ export class Agent {
    * - Recheck tracked unknown operationIds. Once a receipt exists, reload only
    *   if store revision matches that receipt, removing the ref after reload.
    * - Receipt === null handles remain retryable by the host at the SAME premise
-   *   revision, and are pruned once state.revision exceeds expectedRevision (CAS
-   *   makes any later retry of that stale prepared handle fail deterministically).
+   *   revision, and are pruned only once LOCAL v4Revision exceeds expectedRevision
+   *   (so a commit landing between query() and loadSession() is never mistaken for
+   *   premise expiry). Any remaining version jump re-checks our original receipts
+   *   before falling back to SessionConflictError for unrelated external writes.
    * - An uncommitted first register with no session row is a legal unregistered
    *   initial state: drop that handle and let the next explicit input register.
    */
@@ -1256,16 +1258,31 @@ export class Agent {
         }
         throw new SessionNotFoundError(this.sid)
       }
-      if (typeof ref.expectedRevision === 'number' && handleState.revision > ref.expectedRevision) {
+      if (typeof ref.expectedRevision === 'number' && this.v4Revision > ref.expectedRevision) {
         this.removeUnknownWriteRef(ref.operationId)
       }
     }
 
-    const state = await store.loadSession(this.sid)
+    let state = await store.loadSession(this.sid)
     if (!state) {
       // Initial register was confirmed not committed and session was never created.
       if (!this.v4Registered && this.v4Revision === 0 && this.pendingUnknownWrites.length === 0) return
       throw new SessionNotFoundError(this.sid)
+    }
+    if (state.revision !== this.v4Revision) {
+      // A tracked operation may have committed between query() and loadSession().
+      // Recheck by its original operationId and adopt ONLY confirmed own receipts.
+      for (const ref of [...this.pendingUnknownWrites]) {
+        const receipt = await coordinator.query(this.sid, ref.operationId)
+        if (receipt === null) continue
+        await this.loadVerifiedDurableContext(receipt.revision ?? state.revision)
+        this.removeUnknownWriteRef(ref.operationId)
+        reloaded = true
+        const refreshed = await store.loadSession(this.sid)
+        if (!refreshed) throw new SessionNotFoundError(this.sid)
+        state = refreshed
+        if (state.revision === this.v4Revision) break
+      }
     }
     if (state.revision !== this.v4Revision) {
       throw new SessionConflictError(this.sid, this.v4Revision, state.revision)

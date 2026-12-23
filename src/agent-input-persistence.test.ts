@@ -1687,3 +1687,69 @@ describe('review round 8 regressions (issue #195)', () => {
     expect(trackedQueries).toBe(queriesAfterPrune)
   })
 })
+
+describe('review round 9 regressions (issue #195)', () => {
+  it('recovers when the delayed original write commits between the null receipt query and state read', async () => {
+    for (const kind of ['checkpoint', 'revise'] as const) {
+      const sessionId = `delayed-original-commit-${kind}`
+      const store = new InMemorySessionStore()
+      const coordinator = new WriteCoordinator({ store })
+      const requests: NormalizedMessageParam[][] = []
+      const agent = makeAgent(store, coordinator, sessionId)
+      injectProvider(agent, textProvider((messages) => requests.push(messages)))
+      await drain(agent, 'seed round')
+
+      const originalCommit = store.commit.bind(store)
+      let deferredCommit: (() => Promise<unknown>) | undefined
+      store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+        const target = kind === 'checkpoint' ? prepared.kind === 'checkpoint' && deferredCommit === undefined && requests.length > 0 : prepared.kind === 'revise'
+        if (target) {
+          const captured = () => originalCommit(sid, prepared, opts)
+          deferredCommit = captured
+          // Hold the real commit; report an unknown transport failure first.
+          throw new Error('transport timeout; commit will be delivered late')
+        }
+        return originalCommit(sid, prepared, opts)
+      }
+
+      const input = kind === 'checkpoint'
+        ? 'DELAYED_X_CHECKPOINT'
+        : [
+            { type: 'text', text: 'DELAYED_X_REVISE' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'P'.repeat(5000) } },
+          ] as ContentBlockParam[]
+      await expect(drain(
+        agent,
+        input,
+        kind === 'revise' ? { maxRequestBodyBytes: 1024 } : undefined,
+      )).rejects.toThrow(CoordinatorUnknownError)
+      store.commit = originalCommit
+      expect(deferredCommit).toBeDefined()
+
+      // Deliver the held original commit right inside the state read that follows
+      // the first not-committed receipt check of the next query.
+      const originalLoadSession = store.loadSession.bind(store)
+      let commitDuringStateRead = true
+      store.loadSession = async (sid) => {
+        if (commitDuringStateRead && deferredCommit) {
+          commitDuringStateRead = false
+          await deferredCommit()
+        }
+        return originalLoadSession(sid)
+      }
+
+      await drain(agent, 'continue after delayed commit')
+      store.loadSession = originalLoadSession
+      await agent.close()
+
+      const needle = kind === 'checkpoint' ? 'DELAYED_X_CHECKPOINT' : 'DELAYED_X_REVISE'
+      const sent = JSON.stringify(requests.at(-1))
+      expect(sent.match(new RegExp(needle, 'g'))).toHaveLength(1)
+      const state = await store.loadSession(sessionId)
+      if (!state) throw new Error('state missing')
+      const context = await store.loadContext(sessionId, state.currentBranchId)
+      expect(context.filter((message) => textOf(message).includes(needle))).toHaveLength(1)
+      if (kind === 'revise') expect(hasImage(context)).toBe(false)
+    }
+  })
+})
