@@ -1342,7 +1342,7 @@ describe('review round 7 regressions (issue #195)', () => {
     failBeforeCommit: boolean,
     hostRetry: boolean,
     nextAction: 'query' | 'compact' | 'close',
-  ): Promise<{ store: InMemorySessionStore; requests: NormalizedMessageParam[][]; unknown: CoordinatorUnknownError }> {
+  ): Promise<void> {
     const store = new InMemorySessionStore()
     const coordinator = new WriteCoordinator({ store })
     const requests: NormalizedMessageParam[][] = []
@@ -1397,7 +1397,6 @@ describe('review round 7 regressions (issue #195)', () => {
       const lastRequest = JSON.stringify(requests.at(-1))
       expect(lastRequest.match(/EARLY_UNKNOWN_X/g)).toHaveLength(1)
     }
-    return { store, requests, unknown }
   }
 
   it('continues the same Agent after commit-then-lost-ACK early checkpoint is host-confirmed, for query/compact/close', async () => {
@@ -1506,5 +1505,185 @@ describe('review round 7 regressions (issue #195)', () => {
     const context = await store.loadContext(sessionId, state.currentBranchId)
     expect(context.filter((message) => textOf(message).includes('LOOK_BEFORE_CLOSE'))).toHaveLength(1)
     expect(hasImage(context)).toBe(false)
+  })
+})
+
+describe('review round 8 regressions (issue #195)', () => {
+  it('keeps restored context and invalidates old engine even when the final sync read fails once', async () => {
+    const sessionId = 'resync-third-read-fails'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: NormalizedMessageParam[][] = []
+    const summaryInputs: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, {
+      apiType: 'anthropic-messages' as const,
+      async createMessage(params): Promise<CreateMessageResponse> {
+        if (params.system.includes('conversation summarizer')) {
+          summaryInputs.push(params.messages)
+          return {
+            content: [{ type: 'text', text: 'R8_SUMMARY' }],
+            stopReason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+          }
+        }
+        return {
+          content: [{ type: 'text', text: 'plain' }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+        }
+      },
+      async *createMessageStream(params): AsyncGenerator<StreamChunk> {
+        if (params.system.includes('conversation summarizer')) {
+          summaryInputs.push(params.messages)
+          yield { type: 'text', index: 0, delta: 'R8_SUMMARY' }
+        } else {
+          requests.push(params.messages)
+          yield { type: 'text', index: 0, delta: 'ok' }
+        }
+        yield { type: 'done', index: -1 }
+      },
+    })
+    await drain(agent, 'one')
+    await drain(agent, 'two')
+    await drain(agent, 'three')
+
+    const originalCommit = store.commit.bind(store)
+    let loseCheckpointAck = true
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (prepared.kind === 'checkpoint' && loseCheckpointAck) {
+        loseCheckpointAck = false
+        await originalCommit(sid, prepared, opts)
+        throw new Error('ack lost after input checkpoint commit')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    await expect(drain(agent, 'CONFIRMED_X_ROUND8')).rejects.toThrow(CoordinatorUnknownError)
+    store.commit = originalCommit
+
+    const originalLoadSession = store.loadSession.bind(store)
+    let readCount = 0
+    let failThirdRead = true
+    store.loadSession = async (sid) => {
+      if (failThirdRead) {
+        readCount++
+        if (readCount === 3) {
+          failThirdRead = false
+          throw new Error('transient failure on third loadSession during resync')
+        }
+      }
+      return originalLoadSession(sid)
+    }
+
+    await expect(drain(agent, 'first attempt continues')).rejects.toThrow('third loadSession')
+    store.loadSession = originalLoadSession
+
+    await drain(agent, 'second attempt continues')
+    const lastRequest = requests.at(-1)!
+    const joined = JSON.stringify(lastRequest)
+    expect(joined.match(/CONFIRMED_X_ROUND8/g)).toHaveLength(1)
+    expect(joined.indexOf('CONFIRMED_X_ROUND8')).toBeLessThan(joined.lastIndexOf('second attempt continues'))
+
+    await agent.compact({ protectedQueries: 0 })
+    expect(JSON.stringify(summaryInputs)).toContain('CONFIRMED_X_ROUND8')
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    expect(context.some((message) => textOf(message).includes('R8_SUMMARY'))).toBe(true)
+  })
+
+  it('allows a fresh query or close after an initial register failed before commit and host abandons it', async () => {
+    for (const action of ['close', 'query'] as const) {
+      const sessionId = `initial-register-abandoned-${action}`
+      const store = new InMemorySessionStore()
+      const coordinator = new WriteCoordinator({ store })
+      const requests: NormalizedMessageParam[][] = []
+      const agent = makeAgent(store, coordinator, sessionId)
+      injectProvider(agent, textProvider((messages) => requests.push(messages)))
+
+      const originalCommit = store.commit.bind(store)
+      let registerAttempts = 0
+      let failRegister = true
+      store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+        if (prepared.kind === 'register') {
+          registerAttempts++
+          if (failRegister) {
+            failRegister = false
+            throw new Error('connection lost before register commit')
+          }
+        }
+        return originalCommit(sid, prepared, opts)
+      }
+
+      let unknown: unknown
+      try {
+        await drain(agent, 'ABANDONED_FIRST_INPUT')
+      } catch (error) {
+        unknown = error
+      }
+      expect(unknown).toBeInstanceOf(CoordinatorUnknownError)
+      if (!(unknown instanceof CoordinatorUnknownError)) throw new Error('expected unknown error')
+      expect(registerAttempts).toBe(1)
+      expect(await coordinator.query(sessionId, unknown.prepared.operationId)).toBeNull()
+
+      if (action === 'close') {
+        await agent.close()
+        expect(registerAttempts).toBe(1)
+      }
+
+      await drain(agent, 'FRESH_NEW_INPUT')
+      expect(registerAttempts).toBe(2)
+      expect(requests).toHaveLength(1)
+      const sent = JSON.stringify(requests[0])
+      expect(sent).toContain('FRESH_NEW_INPUT')
+      expect(sent).not.toContain('ABANDONED_FIRST_INPUT')
+      const state = await store.loadSession(sessionId)
+      if (!state) throw new Error('state missing')
+      const context = await store.loadContext(sessionId, state.currentBranchId)
+      expect(context.some((message) => textOf(message).includes('ABANDONED_FIRST_INPUT'))).toBe(false)
+      expect(context.filter((message) => textOf(message).includes('FRESH_NEW_INPUT'))).toHaveLength(1)
+    }
+  })
+
+  it('stops querying stale uncommitted unknown handles once their CAS premise revision has passed', async () => {
+    const sessionId = 'stale-unknown-handle-pruning'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, textProvider(() => {}))
+    await drain(agent, 'base')
+
+    const originalCommit = store.commit.bind(store)
+    let failOnce = true
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (prepared.kind === 'checkpoint' && failOnce) {
+        failOnce = false
+        throw new Error('disconnect before checkpoint')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    let unknown: unknown
+    try {
+      await drain(agent, 'never committed unknown')
+    } catch (error) {
+      unknown = error
+    }
+    if (!(unknown instanceof CoordinatorUnknownError)) throw new Error('expected unknown error')
+    store.commit = originalCommit
+    const trackedId = unknown.prepared.operationId
+
+    let trackedQueries = 0
+    const originalQueryOperation = store.queryOperation.bind(store)
+    store.queryOperation = async (sid, operationId) => {
+      if (operationId === trackedId) trackedQueries++
+      return originalQueryOperation(sid, operationId)
+    }
+
+    await drain(agent, 'normal step 1')
+    await drain(agent, 'normal step 2')
+    const queriesAfterPrune = trackedQueries
+    expect(queriesAfterPrune).toBeGreaterThan(0)
+    await drain(agent, 'normal step 3')
+    expect(trackedQueries).toBe(queriesAfterPrune)
   })
 })

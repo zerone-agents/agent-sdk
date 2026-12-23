@@ -280,7 +280,12 @@ export class Agent {
    * after a not-committed query because the host may still retry the exact handle
    * later; store CAS prevents a stale retry from overwriting a newer revision.
    */
-  private readonly pendingUnknownPrepared: PreparedOperation[] = []
+  private readonly pendingUnknownWrites: Array<{
+    operationId: string
+    kind: PreparedOperation['kind']
+    /** CAS premise for transcript operations; omitted for premise-free register. */
+    expectedRevision?: number | null
+  }> = []
 
   /** Per-agent skill registry: defaultRegistry (programmatic) as base + own filesystem overlay. */
   readonly skillRegistry = new SkillRegistry(defaultRegistry)
@@ -1199,22 +1204,33 @@ export class Agent {
 
   private trackUnknownOperation(error: unknown): void {
     if (!(error instanceof CoordinatorUnknownError)) return
-    if (this.pendingUnknownPrepared.some((prepared) => prepared.operationId === error.prepared.operationId)) return
-    this.pendingUnknownPrepared.push(error.prepared)
+    const prepared = error.prepared
+    if (this.pendingUnknownWrites.some((item) => item.operationId === prepared.operationId)) return
+    // Keep only lightweight metadata, never the full input payload.
+    this.pendingUnknownWrites.push({
+      operationId: prepared.operationId,
+      kind: prepared.kind,
+      ...('expectedRevision' in prepared ? { expectedRevision: prepared.expectedRevision } : {}),
+    })
+  }
+
+  private removeUnknownWriteRef(operationId: string): void {
+    const index = this.pendingUnknownWrites.findIndex((item) => item.operationId === operationId)
+    if (index >= 0) this.pendingUnknownWrites.splice(index, 1)
   }
 
   /**
    * Shared pre-operation guard for query(), compactStream() and close():
-   * - Recheck every tracked unknown operationId. When its receipt exists, reload
-   *   context/index/revision only if the current store revision matches THAT
-   *   receipt's revision; remove the handle only after the reload succeeds.
-   * - Keep handles whose query is still null (host retry may come later), but do
-   *   not implicitly resend or adopt unrelated external revisions.
-   * - Reload durable context if a prior fallback left rollback history in memory
-   *   (or forceDurableReload is requested by strip-failure recovery).
+   * - Recheck tracked unknown operationIds. Once a receipt exists, reload only
+   *   if store revision matches that receipt, removing the ref after reload.
+   * - Receipt === null handles remain retryable by the host at the SAME premise
+   *   revision, and are pruned once state.revision exceeds expectedRevision (CAS
+   *   makes any later retry of that stale prepared handle fail deterministically).
+   * - An uncommitted first register with no session row is a legal unregistered
+   *   initial state: drop that handle and let the next explicit input register.
    */
   private async syncSessionStateBeforeWrite(forceDurableReload = false): Promise<void> {
-    if (this.pendingUnknownPrepared.length === 0 && !this.historyResyncRequired && !forceDurableReload) return
+    if (this.pendingUnknownWrites.length === 0 && !this.historyResyncRequired && !forceDurableReload) return
     if (!this.v4store || !this.v4coordinator) {
       if (this.historyResyncRequired) throw new Error('Cannot resync session history without a store')
       return
@@ -1223,28 +1239,39 @@ export class Agent {
     const coordinator = this.v4coordinator
     let reloaded = false
 
-    for (const prepared of [...this.pendingUnknownPrepared]) {
-      const receipt = await coordinator.query(this.sid, prepared.operationId)
+    for (const ref of [...this.pendingUnknownWrites]) {
+      const receipt = await coordinator.query(this.sid, ref.operationId)
       if (receipt !== null) {
         await this.loadVerifiedDurableContext(receipt.revision ?? this.v4Revision)
-        const index = this.pendingUnknownPrepared.findIndex((item) => item.operationId === prepared.operationId)
-        if (index >= 0) this.pendingUnknownPrepared.splice(index, 1)
+        this.removeUnknownWriteRef(ref.operationId)
         reloaded = true
+        continue
+      }
+
+      const handleState = await store.loadSession(this.sid)
+      if (!handleState) {
+        if (ref.kind === 'register' && !this.v4Registered && this.v4Revision === 0) {
+          this.removeUnknownWriteRef(ref.operationId)
+          continue
+        }
+        throw new SessionNotFoundError(this.sid)
+      }
+      if (typeof ref.expectedRevision === 'number' && handleState.revision > ref.expectedRevision) {
+        this.removeUnknownWriteRef(ref.operationId)
       }
     }
 
     const state = await store.loadSession(this.sid)
-    if (!state) throw new SessionNotFoundError(this.sid)
+    if (!state) {
+      // Initial register was confirmed not committed and session was never created.
+      if (!this.v4Registered && this.v4Revision === 0 && this.pendingUnknownWrites.length === 0) return
+      throw new SessionNotFoundError(this.sid)
+    }
     if (state.revision !== this.v4Revision) {
       throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
     }
     if (!reloaded && (forceDurableReload || this.historyResyncRequired)) {
       await this.loadVerifiedDurableContext(state.revision)
-      reloaded = true
-    }
-    if (reloaded) {
-      // Never let a subsequent query overwrite reloaded history from an old engine.
-      this.currentEngine = null
     }
   }
 
@@ -1268,6 +1295,9 @@ export class Agent {
     this.v4Revision = state.revision
     this.sessionRevision = state.revision
     this.historyResyncRequired = false
+    // Invalidate atomically with installing history: even if a later sync read
+    // fails, the next query must build from restored history, never the old engine.
+    this.currentEngine = null
   }
 
   /**
@@ -1713,7 +1743,7 @@ export class Agent {
     if (
       !pendingInput
       && this.history.length === 0
-      && this.pendingUnknownPrepared.length === 0
+      && this.pendingUnknownWrites.length === 0
       && !this.historyResyncRequired
     ) return
 
