@@ -1,4 +1,5 @@
 import { DEFAULT_MAX_REQUEST_BODY_BYTES } from './tokens.js'
+import type { NormalizedContentBlock } from '../providers/types.js'
 
 export function estimateBodyBytes(messages: any[], systemPrompt?: string): number {
   let size = 0
@@ -123,7 +124,7 @@ export function enforceBodySizeLimit(
     // can locate the original image block by identity (#195 review).
     return {
       ...msg,
-      content: msg.content.map((block: any) =>
+      content: msg.content.map((block: NormalizedContentBlock) =>
         block?.type === 'tool_result' && Array.isArray(block.content)
           ? { ...block, content: [...block.content] }
           : block),

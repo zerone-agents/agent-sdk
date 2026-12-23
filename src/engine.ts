@@ -393,8 +393,12 @@ export class QueryEngine {
       }
     }
 
+    let aborted = false
     while (turnsRemaining > 0) {
-      if (this.config.abortSignal?.aborted) break
+      if (this.config.abortSignal?.aborted) {
+        aborted = true
+        break
+      }
 
       systemPrompt = renderSystemPrompt(promptParts)
 
@@ -813,17 +817,20 @@ export class QueryEngine {
     await this.executeHooks('SessionEnd')
 
     // Yield enriched final result
-    const endSubtype = budgetExceeded
-      ? 'error_max_budget_usd'
-      : turnsRemaining <= 0
-        ? 'error_max_turns'
-        : 'success'
+    const endSubtype = aborted
+      ? 'error_during_execution'
+      : budgetExceeded
+        ? 'error_max_budget_usd'
+        : turnsRemaining <= 0
+          ? 'error_max_turns'
+          : 'success'
 
     yield {
       type: 'result',
       subtype: endSubtype,
       session_id: this.sessionId,
       is_error: endSubtype !== 'success',
+      ...(aborted ? { errors: ['Query aborted'] } : {}),
       num_turns: this.turnCount,
       total_cost_usd: this.totalCost,
       duration_api_ms: Math.round(this.apiTimeMs),

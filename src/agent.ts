@@ -268,8 +268,13 @@ export class Agent {
   private v4Registered = false
   /** R16：在途 checkpoint prepared——close 超时时作为恢复句柄暴露（query/retry 同一操作）。 */
   private inFlightCheckpointPrepared?: PreparedOperation
-  /** #195 review: the in-flight accepted-input checkpoint; close() must await this same operation. */
-  private pendingAcceptedInput?: Promise<OperationReceipt | undefined>
+  /** #195 review: full accepted-input operation (register + checkpoint); close tracks this same entry. */
+  private pendingAcceptedInput?: {
+    promise: Promise<OperationReceipt | undefined>
+    attempt: { prepared?: PreparedOperation }
+  }
+  /** True when durable context restoration failed and history must be reloaded before another query. */
+  private historyResyncRequired = false
 
   /** Per-agent skill registry: defaultRegistry (programmatic) as base + own filesystem overlay. */
   readonly skillRegistry = new SkillRegistry(defaultRegistry)
@@ -817,6 +822,25 @@ export class Agent {
       diagnostics: this.sink,
     })
 
+    // If a prior strip-revision failure could not even read durable context,
+    // never continue on the stale pre-input snapshot: reload from the store
+    // (failing before any model call if the store is still unreadable).
+    if (this.historyResyncRequired) {
+      const store = this.v4store
+      if (!store) throw new Error('Cannot resync session history without a store')
+      const state = await store.loadSession(this.sid)
+      this.history = state && state.branches.length > 0
+        ? await store.loadContext(this.sid, state.currentBranchId)
+        : []
+      if (state) {
+        this.v4Index = await CommittedMessageIndex.rebuild(store, this.sid, state.currentBranchId || 'b1')
+        this.v4Revision = state.revision
+        this.sessionRevision = state.revision
+      }
+      this.currentEngine = null
+      this.historyResyncRequired = false
+    }
+
     // Sync from previous engine — external modifications (e.g. revert)
     // may have changed engine.messages without updating this.history
     if (this.currentEngine) {
@@ -885,22 +909,25 @@ export class Agent {
           // persistCheckpoint invariant). Idempotent via v4Registered.
           let receipt: OperationReceipt | undefined
           try {
-            await this.ensureV4Registered()
             // #195: persist the accepted user message immediately instead of
-            // waiting for the final checkpoint after a long query. The engine
-            // has already accepted the input (hooks passed); its history now
-            // contains the user message, so commit that prefix before any model
-            // or tool work starts. Keep the pending prefix local until the
-            // checkpoint resolves: close() must not see or re-checkpoint an
-            // unconfirmed input under another operationId.
+            // waiting for the final checkpoint after a long query. Track the
+            // ENTIRE lifecycle (initial register + loadSession/prepare/commit)
+            // in one shared entry from before register starts, and keep the
+            // pending prefix local until the checkpoint resolves so close()
+            // never sees or re-checkpoints an unconfirmed input.
             const acceptedHistory = engine.getMessages()
-            const acceptedInputWrite = this.persistAcceptedInput(acceptedHistory)
-            this.pendingAcceptedInput = acceptedInputWrite
+            const attempt: { prepared?: PreparedOperation } = {}
+            const acceptedInputWrite = (async () => {
+              await this.ensureV4Registered()
+              return this.persistCheckpoint(attempt, acceptedHistory)
+            })()
+            const pendingEntry = { promise: acceptedInputWrite, attempt }
+            this.pendingAcceptedInput = pendingEntry
             try {
               receipt = await acceptedInputWrite
               this.history = acceptedHistory
             } finally {
-              if (this.pendingAcceptedInput === acceptedInputWrite) {
+              if (this.pendingAcceptedInput === pendingEntry) {
                 this.pendingAcceptedInput = undefined
               }
             }
@@ -966,6 +993,7 @@ export class Agent {
                   : []
                 engine.restore({ ...engine.snapshot(), messages: durableHistory })
                 this.history = engine.getMessages()
+                this.historyResyncRequired = false
                 restored = true
               } catch {
                 // Fall through to the pre-submit in-memory snapshot below.
@@ -974,6 +1002,7 @@ export class Agent {
             if (!restored) {
               engine.restore(preSubmitSnapshot)
               this.history = engine.getMessages()
+              this.historyResyncRequired = true
             }
             throw error
           }
@@ -1133,7 +1162,9 @@ export class Agent {
    */
   async getMessageHistory(): Promise<NormalizedMessageParam[]> {
     await this.setupDone
-    return [...this.history]
+    // Deep copy: callers may reorder or mutate blocks; that must never mutate
+    // the live engine transcript in place (#195 review P1).
+    return structuredClone(this.history)
   }
 
   /**
@@ -1176,17 +1207,6 @@ export class Agent {
     this.v4Revision = result.receipt.revision ?? this.v4Revision
     this.engineCompactRevision = this.v4Revision   // own-compact 识别回执
     this.sessionRevision = this.v4Revision
-  }
-
-  /**
-   * Persist the accepted user input before model/tool work starts (issue #195).
-   * Returns the checkpoint receipt when durability is enabled, otherwise
-   * undefined (ephemeral agent / persistence disabled).
-   */
-  private async persistAcceptedInput(
-    acceptedHistory: readonly NormalizedMessageParam[],
-  ): Promise<OperationReceipt | undefined> {
-    return this.persistCheckpoint(undefined, acceptedHistory)
   }
 
   /**
@@ -1263,21 +1283,25 @@ export class Agent {
       if (Array.isArray(content)) {
         for (const change of changes) {
           if (change.messageId !== messageId) continue
+          const targetBlock: NormalizedContentBlock | undefined = content[change.blockIndex]
           if (change.subIndex !== undefined) {
-            const targetBlock = content[change.blockIndex]
             if (
               targetBlock !== undefined
               && typeof targetBlock !== 'string'
               && targetBlock.type === 'tool_result'
               && Array.isArray(targetBlock.content)
             ) {
+              const subBlock = targetBlock.content[change.subIndex] as { type?: unknown } | undefined
+              if (subBlock?.type !== 'image') continue
               const nextContent: NormalizedContentBlock[] = [...content]
               const nextSubContent = [...targetBlock.content]
               nextSubContent[change.subIndex] = change.replacement
               nextContent[change.blockIndex] = { ...targetBlock, content: nextSubContent }
               content = nextContent
             }
-          } else {
+          } else if (targetBlock?.type === 'image') {
+            // Verify the COMMITTED slot still holds an image — never overwrite
+            // user text at a position shifted by caller block reordering.
             const nextContent: NormalizedContentBlock[] = [...content]
             nextContent[change.blockIndex] = change.replacement
             content = nextContent
@@ -1628,22 +1652,22 @@ export class Agent {
 
     let timerHandle: ReturnType<typeof setTimeout> | undefined
     const attempt: { prepared?: PreparedOperation } = {}
-    const pendingPrepared = pendingInput ? this.inFlightCheckpointPrepared : undefined
-    // When an input checkpoint is already in flight, close tracks THAT exact
-    // operation instead of creating a second checkpoint. The same close timeout
-    // budget and recovery handles apply to the wait itself.
+    // Track the shared input attempt from register through checkpoint, reading
+    // its latest prepared at timeout/completion time (it may be prepared after
+    // close started while loadSession/register was still pending).
     const checkpoint: Promise<OperationReceipt | undefined> = pendingInput
-      ?? this.persistCheckpoint(attempt)
+      ? pendingInput.promise
+      : this.persistCheckpoint(attempt)
     const completion: Promise<CheckpointCompletion> = checkpoint.then(
       (receipt) => ({
         status: 'committed' as const,
         receipt,
-        prepared: pendingInput ? pendingPrepared : attempt.prepared,
+        prepared: pendingInput ? pendingInput.attempt.prepared : attempt.prepared,
       }),
       (error: unknown) => ({
         status: 'failed' as const,
         error,
-        prepared: pendingInput ? pendingPrepared : attempt.prepared,
+        prepared: pendingInput ? pendingInput.attempt.prepared : attempt.prepared,
       }),
     )
     const timer = new Promise<never>((_, reject) => {
@@ -1651,7 +1675,7 @@ export class Agent {
         () => reject(new SessionCloseTimeoutError(
           this.sid,
           timeoutMs,
-          pendingInput ? pendingPrepared : this.inFlightCheckpointPrepared,
+          pendingInput ? pendingInput.attempt.prepared : this.inFlightCheckpointPrepared,
           completion,
         )),
         timeoutMs,

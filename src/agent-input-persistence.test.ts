@@ -906,3 +906,236 @@ describe('close timeout while input checkpoint is pending (issue #195)', () => {
     expect((await store.loadContext(sessionId, state.currentBranchId)).map(textOf)).toEqual(['seed'])
   })
 })
+
+describe('review round 5 regressions (issue #195)', () => {
+  it('reports an interrupted query as error rather than success when abort lands during input persistence', async () => {
+    const sessionId = 'abort-during-input-write'
+    const store = new InMemorySessionStore()
+    await seedUserMessage(sessionId, new WriteCoordinator({ store }), 'seed')
+    const gate = blockFirstCheckpointStoreCommit(store)
+    const agent = makeAgent(store, new WriteCoordinator({ store }), sessionId, { resume: sessionId })
+    let modelCalls = 0
+    injectProvider(agent, textProvider(() => { modelCalls++ }))
+
+    const queryRun = drain(agent, 'interrupt during write')
+    await gate.entered
+    await agent.interrupt()
+    gate.release(false)
+    const events = await queryRun
+
+    const results = events.filter((event) => event.type === 'result')
+    expect(results).toHaveLength(1)
+    const result = results[0]!
+    if (result.type !== 'result') throw new Error('not result')
+    expect(result.subtype).not.toBe('success')
+    expect(result.is_error).toBe(true)
+    expect(result.num_turns).toBe(0)
+    expect(result.truncated).not.toBe(true)
+    expect(modelCalls).toBe(0)
+    const userEvent = requireSingleUserEvent(events)
+    expect(userEvent.persisted).toBe(true)
+  })
+
+  it('isolates caller reordering and never overwrites a non-image committed block position', async () => {
+    const sessionId = 'caller-reorder-content'
+    const store = new InMemorySessionStore()
+    const agent = makeAgent(store, new WriteCoordinator({ store }), sessionId)
+    injectProvider(agent, textProvider())
+    const input: ContentBlockParam[] = [
+      { type: 'text', text: 'look' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'H'.repeat(5000) } },
+    ]
+    const firstEvents = await drain(agent, input)
+    const originalUserId = requireSingleUserEvent(firstEvents).uuid
+
+    const exposed = await agent.getMessageHistory()
+    const exposedUser = exposed.find((message) => message.id === originalUserId)
+    if (!exposedUser || !Array.isArray(exposedUser.content)) throw new Error('rich user missing')
+    exposedUser.content.reverse()
+
+    await drain(agent, 'follow-up', { maxRequestBodyBytes: 1024 })
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    const persistedUser = context.find((message) => message.id === originalUserId)
+    if (!persistedUser) throw new Error('persisted original user missing')
+    expect(Array.isArray(persistedUser.content) && persistedUser.content[0]?.type === 'text').toBe(true)
+    expect(textOf(persistedUser).startsWith('look')).toBe(true)
+    expect(hasImage([persistedUser])).toBe(false)
+
+    const resumedRequests: NormalizedMessageParam[][] = []
+    const resumed = makeAgent(store, new WriteCoordinator({ store }), sessionId, { resume: sessionId })
+    injectProvider(resumed, textProvider((messages) => resumedRequests.push(messages)))
+    await drain(resumed, 'continue after resume')
+    expect(hasImage(resumedRequests[0]!)).toBe(false)
+  })
+
+  it('resyncs from durable store on the next query when strip revision and fallback read both fail once', async () => {
+    const sessionId = 'strip-and-read-transient-failure'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, textProvider())
+    await drain(agent, 'previous round')
+    await drain(agent, [
+      { type: 'text', text: 'look original' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'I'.repeat(5000) } },
+    ] as ContentBlockParam[], { maxRequestBodyBytes: 1024 })
+
+    // Use a fresh second accepted image whose revision fails; make the fallback loadContext fail once.
+    const imageInput: ContentBlockParam[] = [
+      { type: 'text', text: 'second image look' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'J'.repeat(5000) } },
+    ]
+    let failRevise = false
+    let failNextContextRead = false
+    const originalCommit = store.commit.bind(store)
+    const originalLoadContext = store.loadContext.bind(store)
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (failRevise && prepared.kind === 'revise') {
+        failRevise = false
+        failNextContextRead = true
+        throw new WriteNotAuthorizedError('revise rejected once')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    store.loadContext = async (sid, branchId) => {
+      if (failNextContextRead) {
+        failNextContextRead = false
+        throw new Error('transient loadContext failure')
+      }
+      return originalLoadContext(sid, branchId)
+    }
+    failRevise = true
+    await expect(drain(agent, imageInput, { maxRequestBodyBytes: 1024 })).rejects.toThrow(WriteNotAuthorizedError)
+
+    const nextRequests: NormalizedMessageParam[][] = []
+    injectProvider(agent, textProvider((messages) => nextRequests.push(messages)))
+    await drain(agent, 'continue')
+    expect(nextRequests).toHaveLength(1)
+    const serializedRequest = JSON.stringify(nextRequests[0])
+    expect(serializedRequest.match(/second image look/g)).toHaveLength(1)
+    expect(serializedRequest.indexOf('second image look')).toBeLessThan(serializedRequest.indexOf('continue'))
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const persistedUsers = (await store.loadContext(sessionId, state.currentBranchId))
+      .filter((message) => message.role === 'user')
+      .map(textOf)
+    expect(persistedUsers.filter((text) => text === 'second image look')).toHaveLength(1)
+  })
+
+  it('close timeout reads the prepared handle created after loadSession, not a snapshot from close start', async () => {
+    const sessionId = 'close-prepared-after-loadsession'
+    const store = new InMemorySessionStore()
+    await seedUserMessage(sessionId, new WriteCoordinator({ store }), 'seed')
+    const agent = makeAgent(store, new WriteCoordinator({ store }), sessionId, {
+      resume: sessionId,
+      sessionCloseTimeoutMs: 30,
+    })
+    await agent.getMessageHistory() // finish setup's loadSession before arming gates
+    injectProvider(agent, textProvider())
+
+    let signalLoadEntered!: () => void
+    let releaseLoad!: () => void
+    let signalCommitEntered!: () => void
+    let releaseCommit!: () => void
+    const loadEntered = new Promise<void>((resolve) => { signalLoadEntered = resolve })
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve })
+    const commitEntered = new Promise<void>((resolve) => { signalCommitEntered = resolve })
+    const commitGate = new Promise<void>((resolve) => { releaseCommit = resolve })
+    let armLoad = true
+    let commitCalls = 0
+    let commitOperationId = ''
+    const originalLoad = store.loadSession.bind(store)
+    const originalCommit = store.commit.bind(store)
+    store.loadSession = async (sid) => {
+      if (armLoad) {
+        armLoad = false
+        signalLoadEntered()
+        await loadGate
+      }
+      return originalLoad(sid)
+    }
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (prepared.kind === 'checkpoint') {
+        commitCalls++
+        commitOperationId = prepared.operationId
+        signalCommitEntered()
+        await commitGate
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+
+    const queryRun = drain(agent, 'input after load pause')
+    queryRun.catch(() => {})
+    await loadEntered
+    await agent.interrupt()
+    const closeRun = agent.close().then(() => undefined, (error: unknown) => error)
+    releaseLoad()
+    await commitEntered
+    const closeError = await closeRun
+    if (!(closeError instanceof SessionCloseTimeoutError)) {
+      releaseCommit()
+      await Promise.allSettled([queryRun])
+      throw new Error('expected close timeout while commit pending')
+    }
+    expect(closeError.prepared?.operationId).toBe(commitOperationId)
+    releaseCommit()
+    await Promise.allSettled([queryRun])
+    const completion = await closeError.completion
+    expect(completion?.status).toBe('committed')
+    expect(completion?.prepared?.operationId).toBe(commitOperationId)
+    expect(commitCalls).toBe(1)
+  })
+
+  it('close tracks an input that is still paused in initial register and never writes a second checkpoint', async () => {
+    const sessionId = 'close-during-initial-register'
+    const store = new InMemorySessionStore()
+    let signalRegisterEntered!: () => void
+    let releaseRegister!: () => void
+    const registerEntered = new Promise<void>((resolve) => { signalRegisterEntered = resolve })
+    const registerGate = new Promise<void>((resolve) => { releaseRegister = resolve })
+    let firstRegister = true
+    let checkpointCommits = 0
+    const originalCommit = store.commit.bind(store)
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (prepared.kind === 'register' && firstRegister) {
+        firstRegister = false
+        signalRegisterEntered()
+        await registerGate
+      }
+      if (prepared.kind === 'checkpoint') checkpointCommits++
+      return originalCommit(sid, prepared, opts)
+    }
+
+    const agent = makeAgent(store, new WriteCoordinator({ store }), sessionId, {
+      sessionCloseTimeoutMs: 30,
+    })
+    injectProvider(agent, textProvider())
+    const queryRun = drain(agent, 'fresh session input')
+    queryRun.catch(() => {})
+    await registerEntered
+    await agent.interrupt()
+    const closeRun = agent.close().then(() => undefined, (error: unknown) => error)
+
+    // Current bug: close resolves immediately while register is still paused.
+    let guardTimer: ReturnType<typeof setTimeout> | undefined
+    const closeOutcome = await Promise.race([
+      closeRun.then((value) => ({ settled: true, value })),
+      new Promise<{ settled: false }>((resolve) => {
+        guardTimer = setTimeout(() => resolve({ settled: false }), 120)
+      }),
+    ]).finally(() => clearTimeout(guardTimer))
+    releaseRegister()
+    await Promise.allSettled([queryRun])
+
+    if (!closeOutcome.settled) throw new Error('close hung after register release')
+    expect(closeOutcome.value).toBeInstanceOf(SessionCloseTimeoutError)
+    if (!(closeOutcome.value instanceof SessionCloseTimeoutError)) throw new Error('expected close timeout')
+    const completion = await closeOutcome.value.completion
+    expect(completion?.status).toBe('committed')
+    expect(completion?.prepared?.kind).toBe('checkpoint')
+    expect(checkpointCommits).toBe(1)
+  })
+})
