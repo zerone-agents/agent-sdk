@@ -118,7 +118,16 @@ export function enforceBodySizeLimit(
   const result = messages.map((msg) => {
     if (typeof msg.content === 'string') return msg
     if (!Array.isArray(msg.content)) return msg
-    return { ...msg, content: [...msg.content] }
+    // Also isolate nested tool_result containers: mutating block.content below
+    // must not alter the caller's original message before applyImageStripPlan
+    // can locate the original image block by identity (#195 review).
+    return {
+      ...msg,
+      content: msg.content.map((block: any) =>
+        block?.type === 'tool_result' && Array.isArray(block.content)
+          ? { ...block, content: [...block.content] }
+          : block),
+    }
   })
 
   const locations = collectImageLocations(result)

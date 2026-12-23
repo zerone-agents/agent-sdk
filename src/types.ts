@@ -203,6 +203,16 @@ export interface SDKCompactBoundaryMessage {
   summary?: string
 }
 
+/** One image-to-text replacement performed by request-size stripping. */
+export interface SDKImageStripChange {
+  messageId: string
+  /** Index in the containing message's content array. */
+  blockIndex: number
+  /** Present for an image nested inside a tool_result block's content array. */
+  subIndex?: number
+  replacement: { type: 'text'; text: string }
+}
+
 /** Non-fatal warning during agent execution (e.g. images stripped because model doesn't support them). */
 export interface SDKWarningMessage {
   type: 'system'
@@ -214,6 +224,8 @@ export interface SDKWarningMessage {
    * The replacement is persisted before the next provider request starts.
    */
   imageStripMessageIds?: string[]
+  /** Exact block replacements applied by image stripping (preserves other text). */
+  imageStripChanges?: SDKImageStripChange[]
 }
 
 /** Streaming events emitted during auto-compaction. */

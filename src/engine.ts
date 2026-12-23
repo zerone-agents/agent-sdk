@@ -25,6 +25,7 @@ import type {
   ThinkingConfig,
   EngineSnapshot,
   AgentInput,
+  SDKImageStripChange,
 } from './types.js'
 import type {
   LLMProvider,
@@ -111,20 +112,20 @@ function toProviderTool(tool: ToolDefinition): NormalizedTool {
 function applyImageStripPlan(
   messages: NormalizedMessageParam[],
   plan: Array<{ target: any; replacement: any }>,
-): string[] {
-  const modifiedMessageIds = new Set<string>()
+): SDKImageStripChange[] {
+  const changes: SDKImageStripChange[] = []
   for (const { target, replacement } of plan) {
     for (let mi = 0; mi < messages.length; mi++) {
       const msg = messages[mi]
       if (!Array.isArray(msg.content)) continue
       let content = msg.content as any[]
-      let changed = false
+      let changePosition: Pick<SDKImageStripChange, 'blockIndex' | 'subIndex'> | undefined
 
       for (let bi = 0; bi < content.length; bi++) {
         const block = content[bi]
         if (block === target) {
           content = [...content.slice(0, bi), replacement, ...content.slice(bi + 1)]
-          changed = true
+          changePosition = { blockIndex: bi }
           break
         }
         // Nested image inside a tool_result content array
@@ -136,22 +137,28 @@ function applyImageStripPlan(
               content: [...block.content.slice(0, si), replacement, ...block.content.slice(si + 1)],
             }
             content = [...content.slice(0, bi), newBlock, ...content.slice(bi + 1)]
-            changed = true
+            changePosition = { blockIndex: bi, subIndex: si }
             break
           }
         }
       }
 
-      if (changed) {
+      if (changePosition !== undefined) {
         // A block object lives in exactly one message — stop after applying.
         messages[mi] = { ...msg, content }
         const messageId = (msg as { id?: string }).id
-        if (messageId !== undefined) modifiedMessageIds.add(messageId)
+        if (messageId !== undefined) {
+          changes.push({
+            messageId,
+            ...changePosition,
+            replacement: replacement as SDKImageStripChange['replacement'],
+          })
+        }
         break
       }
     }
   }
-  return [...modifiedMessageIds]
+  return changes
 }
 
 /**
@@ -450,12 +457,13 @@ export class QueryEngine {
         // The normalized provider view never replaces history — not even
         // when normalization merged same-role messages or dropped orphaned
         // tool results (e.g. resumed or externally-appended transcripts).
-        const modifiedMessageIds = applyImageStripPlan(this.messages, bodySizeResult.strippedBlocks)
+        const imageStripChanges = applyImageStripPlan(this.messages, bodySizeResult.strippedBlocks)
         yield {
           type: 'system',
           subtype: 'warning',
           message: `Request body exceeded ${maxBodyBytes} byte limit. ${bodySizeResult.strippedCount} image(s) removed from older messages.`,
-          imageStripMessageIds: modifiedMessageIds,
+          imageStripMessageIds: [...new Set(imageStripChanges.map((change) => change.messageId))],
+          imageStripChanges,
         } as SDKMessage
       }
 

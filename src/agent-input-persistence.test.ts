@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { Agent } from './agent.js'
 import { InMemorySessionStore } from './store/in-memory.js'
 import { CoordinatorUnknownError, WriteCoordinator } from './store/coordinator.js'
-import { WriteNotAuthorizedError } from './store/errors.js'
+import { SessionCloseTimeoutError, WriteNotAuthorizedError } from './store/errors.js'
+import type { CommitEntryOpts } from './store/session-store.js'
 import type { OperationReceipt, PreparedOperation } from './store/types.js'
 import type { SnapshotEngine } from './snapshot/index.js'
 import type { AgentOptions, ContentBlockParam, SDKMessage, SDKUserMessage, ToolDefinition } from './types.js'
@@ -62,13 +63,21 @@ function textOf(message: NormalizedMessageParam): string {
 
 function hasImage(messages: NormalizedMessageParam[]): boolean {
   return messages.some((message) =>
-    Array.isArray(message.content) && message.content.some((block) => block.type === 'image'),
+    Array.isArray(message.content) && message.content.some((block) =>
+      block.type === 'image'
+      || (block.type === 'tool_result' && Array.isArray(block.content)
+        && block.content.some((sub) => sub?.type === 'image')),
+    ),
   )
 }
 
-async function drain(agent: Agent, prompt: Parameters<Agent['query']>[0]): Promise<SDKMessage[]> {
+async function drain(
+  agent: Agent,
+  prompt: Parameters<Agent['query']>[0],
+  overrides?: Parameters<Agent['query']>[1],
+): Promise<SDKMessage[]> {
   const events: SDKMessage[] = []
-  for await (const event of agent.query(prompt)) events.push(event)
+  for await (const event of agent.query(prompt, overrides)) events.push(event)
   return events
 }
 
@@ -588,5 +597,312 @@ describe('review round 3 regressions (issue #195)', () => {
       .filter((message) => message.role === 'user')
       .map(textOf)).toEqual(['seed', 'concurrent input'])
     expect(await coordinator.query(sessionId, failedOperationId)).toBeNull()
+  })
+})
+
+describe('review round 4 regressions (issue #195)', () => {
+  it('restores durable history after image-strip revision failure so close never writes compact summaries as messages', async () => {
+    const sessionId = 'strip-revise-fail-after-compact'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId, {
+      maxSessionQueries: 2,
+      maxRequestBodyBytes: 1024,
+    })
+    injectProvider(agent, {
+      apiType: 'anthropic-messages',
+      async createMessage(params): Promise<CreateMessageResponse> {
+        const text = params.system.includes('conversation summarizer') ? 'SUMMARY_BODY_SENTINEL' : 'plain reply'
+        return {
+          content: [{ type: 'text', text }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+        }
+      },
+      async *createMessageStream(): AsyncGenerator<StreamChunk> {
+        yield { type: 'text', index: 0, delta: 'plain reply' }
+        yield { type: 'done', index: -1 }
+      },
+    })
+    await drain(agent, 'one')
+    await drain(agent, 'two')
+    const beforeThird = await store.loadSession(sessionId)
+    if (!beforeThird) throw new Error('state before third query missing')
+
+    let rejectNextRevise = false
+    const originalCommit = store.commit.bind(store)
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (rejectNextRevise && prepared.kind === 'revise') {
+        rejectNextRevise = false
+        throw new WriteNotAuthorizedError('injected fencing rejection on image revise')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+
+    const thirdInput: ContentBlockParam[] = [
+      { type: 'text', text: 'third query with image' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'D'.repeat(5000) } },
+    ]
+    let failure: unknown
+    try {
+      for await (const event of agent.query(thirdInput)) {
+        if (event.type === 'compact' && event.phase === 'end') rejectNextRevise = true
+      }
+    } catch (error) {
+      failure = error
+    }
+    expect(failure).toBeInstanceOf(WriteNotAuthorizedError)
+
+    // The accepted third input was already checkpointed before model work; capture
+    // that durable revision after the failed strip revision, before close().
+    const revisionAtFailure = (await store.loadSession(sessionId))!.revision
+    rejectNextRevise = false
+    await agent.close()
+    const afterClose = await store.loadSession(sessionId)
+    if (!afterClose) throw new Error('state after close missing')
+    expect(afterClose.revision).toBe(revisionAtFailure)
+    expect(beforeThird.revision).toBeLessThan(revisionAtFailure)
+    const persistedContext = await store.loadContext(sessionId, afterClose.currentBranchId)
+    expect(persistedContext.map(textOf).join('\n')).not.toContain('SUMMARY_BODY_SENTINEL')
+    expect(persistedContext.map(textOf).join('\n')).not.toContain('I understand')
+  })
+
+  it('never revises persisted images when persistSession is false on a resumed agent', async () => {
+    const sessionId = 'persist-false-no-image-revision'
+    const store = new InMemorySessionStore()
+    const seedAgent = makeAgent(store, new WriteCoordinator({ store }), sessionId)
+    injectProvider(seedAgent, textProvider())
+    const seedInput: ContentBlockParam[] = [
+      { type: 'text', text: 'seed image prompt' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'E'.repeat(5000) } },
+    ]
+    await drain(seedAgent, seedInput)
+    await seedAgent.close()
+    const before = await store.loadSession(sessionId)
+    if (!before) throw new Error('seed state missing')
+    expect(hasImage(await store.loadContext(sessionId, before.currentBranchId))).toBe(true)
+
+    const resumed = makeAgent(store, new WriteCoordinator({ store }), sessionId, {
+      resume: sessionId,
+      persistSession: false,
+      maxRequestBodyBytes: 1024,
+    })
+    const requests: NormalizedMessageParam[][] = []
+    injectProvider(resumed, textProvider((messages) => requests.push(messages)))
+    const events = await drain(resumed, 'second with small budget')
+    expect(requireSingleUserEvent(events).persisted).toBe(false)
+    expect(hasImage(requests[0]!)).toBe(false)
+
+    const after = await store.loadSession(sessionId)
+    if (!after) throw new Error('after state missing')
+    expect(after.revision).toBe(before.revision)
+    expect(hasImage(await store.loadContext(sessionId, after.currentBranchId))).toBe(true)
+  })
+
+  it('tracks and persists image stripping inside nested tool_result content before resume', async () => {
+    const sessionId = 'nested-tool-image-strip'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const imageTool: ToolDefinition = {
+      name: 'image-tool',
+      description: 'returns an image tool result',
+      inputSchema: { type: 'object', properties: {} },
+      isReadOnly: () => true,
+      async call() {
+        return {
+          type: 'tool_result',
+          tool_use_id: '',
+          content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'F'.repeat(5000) } }],
+        }
+      },
+    }
+    const agent = makeAgent(store, coordinator, sessionId, { customTools: [imageTool] })
+    let call = 0
+    injectProvider(agent, {
+      apiType: 'anthropic-messages',
+      async createMessage(): Promise<CreateMessageResponse> {
+        throw new Error('not used')
+      },
+      async *createMessageStream(): AsyncGenerator<StreamChunk> {
+        if (call++ === 0) {
+          yield { type: 'tool_use', index: 0, id: 'tu_img', name: 'image-tool', input: '{}' }
+        } else {
+          yield { type: 'text', index: 0, delta: 'seen' }
+        }
+        yield { type: 'done', index: -1 }
+      },
+    })
+    await drain(agent, 'run image tool')
+
+    const secondRequests: NormalizedMessageParam[][] = []
+    injectProvider(agent, textProvider((messages) => secondRequests.push(messages)))
+    await drain(agent, 'strip now', { maxRequestBodyBytes: 1024 })
+    expect(secondRequests).toHaveLength(1)
+    expect(hasImage(secondRequests[0]!)).toBe(false)
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    expect(hasImage(await store.loadContext(sessionId, state.currentBranchId))).toBe(false)
+
+    const resumedRequests: NormalizedMessageParam[][] = []
+    const resumed = makeAgent(store, new WriteCoordinator({ store }), sessionId, {
+      resume: sessionId,
+    })
+    injectProvider(resumed, textProvider((messages) => resumedRequests.push(messages)))
+    await drain(resumed, 'continue after resume')
+    expect(hasImage(resumedRequests[0]!)).toBe(false)
+  })
+
+  it('replaces only the stripped image blocks and never unrelated text on the same committed message', async () => {
+    const sessionId = 'image-strip-preserves-committed-text'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId, { maxRequestBodyBytes: 1024 })
+    injectProvider(agent, textProvider())
+    const input: ContentBlockParam[] = [
+      { type: 'text', text: 'look' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'G'.repeat(5000) } },
+    ]
+
+    for await (const event of agent.query(input)) {
+      if (event.type === 'user') {
+        const exposed = await agent.getMessageHistory()
+        const first = exposed[0]
+        if (first && Array.isArray(first.content)) {
+          const textBlock = first.content[0]
+          if (textBlock?.type === 'text') textBlock.text = 'MUTATED_UNRELATED_TEXT'
+        }
+      }
+    }
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    const persistedUser = context.find((message) => message.role === 'user')
+    expect(persistedUser).toBeDefined()
+    expect(hasImage(context)).toBe(false)
+    expect(textOf(persistedUser!).startsWith('look')).toBe(true)
+    expect(textOf(persistedUser!)).not.toContain('MUTATED_UNRELATED_TEXT')
+  })
+})
+
+function blockFirstCheckpointStoreCommit(store: InMemorySessionStore) {
+  let signalEntered!: () => void
+  let releaseGate!: () => void
+  const entered = new Promise<void>((resolve) => { signalEntered = resolve })
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve })
+  const checkpointCommits: PreparedOperation[] = []
+  const failure = { shouldFail: false }
+  const originalCommit = store.commit.bind(store)
+  store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+    if (prepared.kind === 'checkpoint') {
+      checkpointCommits.push(prepared)
+      if (checkpointCommits.length === 1) {
+        signalEntered()
+        await gate
+        if (failure.shouldFail) throw new WriteNotAuthorizedError('late failure from pending input write')
+      }
+    }
+    return originalCommit(sid, prepared, opts)
+  }
+  return {
+    entered,
+    checkpointCommits,
+    release(shouldFail: boolean) {
+      failure.shouldFail = shouldFail
+      releaseGate()
+    },
+  }
+}
+
+describe('close timeout while input checkpoint is pending (issue #195)', () => {
+  it.each(['succeeds', 'fails'] as const)('times out close within sessionCloseTimeoutMs and tracks the one operation when later it %s', async (mode) => {
+    const sessionId = `close-timeout-${mode}`
+    const store = new InMemorySessionStore()
+    await seedUserMessage(sessionId, new WriteCoordinator({ store }), 'seed')
+    const gate = blockFirstCheckpointStoreCommit(store)
+    const agent = makeAgent(store, new WriteCoordinator({ store }), sessionId, {
+      resume: sessionId,
+      sessionCloseTimeoutMs: 20,
+    })
+    let modelCalls = 0
+    injectProvider(agent, textProvider(() => { modelCalls++ }))
+
+    const queryRun = drain(agent, 'input that blocks in store.commit')
+    queryRun.catch(() => {})
+    await gate.entered
+    await agent.interrupt()
+    let closeGuard: ReturnType<typeof setTimeout> | undefined
+    const closeOutcome = await Promise.race([
+      agent.close().then(
+        () => ({ kind: 'closed' as const, error: undefined as unknown }),
+        (error: unknown) => ({ kind: 'error' as const, error }),
+      ),
+      new Promise<{ kind: 'still-pending'; error: undefined }>((resolve) => {
+        closeGuard = setTimeout(() => resolve({ kind: 'still-pending', error: undefined }), 100)
+      }),
+    ]).finally(() => clearTimeout(closeGuard))
+    if (closeOutcome.kind === 'still-pending') {
+      gate.release(true)
+      await Promise.allSettled([queryRun])
+      throw new Error('close() did not honor sessionCloseTimeoutMs')
+    }
+    const closeError = closeOutcome.error
+    expect(closeError).toBeInstanceOf(SessionCloseTimeoutError)
+    if (!(closeError instanceof SessionCloseTimeoutError)) throw new Error('expected close timeout')
+    const operationId = gate.checkpointCommits[0]!.operationId
+    expect(closeError.prepared?.operationId).toBe(operationId)
+    expect(modelCalls).toBe(0)
+    expect(gate.checkpointCommits).toHaveLength(1)
+
+    gate.release(mode === 'fails')
+    await Promise.allSettled([queryRun])
+    const completion = await closeError.completion
+    expect(completion?.status).toBe(mode === 'succeeds' ? 'committed' : 'failed')
+    if (completion?.status === 'committed') expect(completion.receipt?.operationId).toBe(operationId)
+    expect(gate.checkpointCommits).toHaveLength(1)
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const texts = (await store.loadContext(sessionId, state.currentBranchId))
+      .filter((message) => message.role === 'user')
+      .map(textOf)
+    expect(texts).toEqual(mode === 'succeeds' ? ['seed', 'input that blocks in store.commit'] : ['seed'])
+  })
+
+  it('sessionCloseTimeoutMs: 0 returns immediately without waiting for or resubmitting a pending input write', async () => {
+    const sessionId = 'close-timeout-zero'
+    const store = new InMemorySessionStore()
+    await seedUserMessage(sessionId, new WriteCoordinator({ store }), 'seed')
+    const gate = blockFirstCheckpointStoreCommit(store)
+    const agent = makeAgent(store, new WriteCoordinator({ store }), sessionId, {
+      resume: sessionId,
+      sessionCloseTimeoutMs: 0,
+    })
+    injectProvider(agent, textProvider())
+    const queryRun = drain(agent, 'zero timeout input')
+    queryRun.catch(() => {})
+    await gate.entered
+    await agent.interrupt()
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const outcome = await Promise.race([
+        agent.close().then(() => 'closed' as const),
+        new Promise<'still-pending'>((resolve) => {
+          timer = setTimeout(() => resolve('still-pending'), 50)
+        }),
+      ])
+      expect(outcome).toBe('closed')
+      expect(gate.checkpointCommits).toHaveLength(1)
+    } finally {
+      clearTimeout(timer)
+      gate.release(true)
+    }
+    await expect(queryRun).rejects.toThrow(WriteNotAuthorizedError)
+    expect(gate.checkpointCommits).toHaveLength(1)
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    expect((await store.loadContext(sessionId, state.currentBranchId)).map(textOf)).toEqual(['seed'])
   })
 })

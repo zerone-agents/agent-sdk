@@ -33,6 +33,7 @@ import type {
   McpServerConfig,
   AgentInput,
   TokenUsage,
+  SDKImageStripChange,
 } from './types.js'
 import { QueryEngine } from './engine.js'
 import { resolveAgent } from './resolve-agent.js'
@@ -56,7 +57,7 @@ import { createHookRegistry, type HookRegistry, type HookEvent, type HookInput, 
 import { loadSkillsFromFilesystem, SkillRegistry, defaultRegistry, registerSkill as registryRegisterSkill, unregisterSkill as registryUnregisterSkill } from './skills/index.js'
 import type { SkillDefinition } from './skills/types.js'
 import { createProvider, type LLMProvider, type ApiType } from './providers/index.js'
-import type { NormalizedMessageParam } from './providers/types.js'
+import type { NormalizedContentBlock, NormalizedMessageParam } from './providers/types.js'
 import { DEFAULT_MAX_TOKENS } from './engine.js'
 import { type AutoCompactState } from './utils/compact.js'
 import { compactMessagesStream } from './compact-messages.js'
@@ -939,7 +940,7 @@ export class Agent {
         } else if (
           event.type === 'system'
           && event.subtype === 'warning'
-          && event.imageStripMessageIds?.length
+          && event.imageStripChanges?.length
         ) {
           // #195 review P2: the engine has replaced images with request-size
           // placeholders but has not called the provider yet. Persist those
@@ -947,9 +948,33 @@ export class Agent {
           // query rather than running a model request against content whose
           // durable form still differs.
           try {
-            await this.persistImageStripRevisions(event.imageStripMessageIds, engine.getMessages())
+            await this.persistImageStripRevisions(event.imageStripChanges ?? [])
           } catch (error) {
+            // The engine may have compacted and stripped before this explicit
+            // revision failed. Never leave the unpersisted summary pair or a
+            // half-applied in-memory context where close() / the next query can
+            // checkpoint it as ordinary messages: restore the latest durable
+            // store context (which also includes any revisions that DID land).
             skipFinalPersistence = true
+            const durableStore = this.v4store
+            let restored = false
+            if (durableStore) {
+              try {
+                const durableState = await durableStore.loadSession(this.sid)
+                const durableHistory = durableState && durableState.branches.length > 0
+                  ? await durableStore.loadContext(this.sid, durableState.currentBranchId)
+                  : []
+                engine.restore({ ...engine.snapshot(), messages: durableHistory })
+                this.history = engine.getMessages()
+                restored = true
+              } catch {
+                // Fall through to the pre-submit in-memory snapshot below.
+              }
+            }
+            if (!restored) {
+              engine.restore(preSubmitSnapshot)
+              this.history = engine.getMessages()
+            }
             throw error
           }
         }
@@ -1191,16 +1216,11 @@ export class Agent {
    * in place via buildReviseContext.
    */
   private async persistImageStripRevisions(
-    messageIds: readonly string[],
-    currentHistory: readonly NormalizedMessageParam[],
+    changes: readonly SDKImageStripChange[],
   ): Promise<void> {
-    if (!this.v4store || !this.v4coordinator || !this.v4Index || messageIds.length === 0) return
-    const requestedIds = new Set(messageIds)
-    const currentById = new Map<string, NormalizedMessageParam>()
-    for (const message of currentHistory) {
-      const id = (message as { id?: string }).id
-      if (id !== undefined && requestedIds.has(id)) currentById.set(id, message)
-    }
+    if (this.cfg.persistSession === false) return
+    if (!this.v4store || !this.v4coordinator || !this.v4Index || changes.length === 0) return
+    const requestedIds = new Set(changes.map((change) => change.messageId))
 
     const initialState = await this.v4store.loadSession(this.sid)
     if (!initialState || !initialState.currentBranchId) return
@@ -1209,7 +1229,7 @@ export class Agent {
     const effectiveRecords = await this.v4store.loadRecords(this.sid, initialBranch.effective)
     const committedTargetIds: string[] = []
     for (const record of effectiveRecords) {
-      if (record !== null && currentById.has(record.messageId)) {
+      if (record !== null && requestedIds.has(record.messageId)) {
         committedTargetIds.push(record.messageId)
       }
     }
@@ -1232,17 +1252,47 @@ export class Agent {
       const currentRecordId = branch.effective.find(
         (rid) => recordMap.get(rid)?.messageId === messageId,
       )
-      const currentMessage = currentById.get(messageId)
-      if (currentRecordId === undefined || currentMessage === undefined) continue
-      // Idempotence guard: an already-applied revision for the same target is
-      // a no-op; only write when the stored content actually differs.
+      if (currentRecordId === undefined) continue
       const currentEffectiveRecord = recordMap.get(currentRecordId)
-      if (currentEffectiveRecord && canonicalJSON(currentEffectiveRecord.message.content) === canonicalJSON(currentMessage.content)) {
+      if (!currentEffectiveRecord) continue
+
+      // Build from the COMMITTED message and apply only the engine-reported
+      // image replacements — never write mutable in-memory text or metadata.
+      const revisedMessage = structuredClone(currentEffectiveRecord.message)
+      let content = revisedMessage.content
+      if (Array.isArray(content)) {
+        for (const change of changes) {
+          if (change.messageId !== messageId) continue
+          if (change.subIndex !== undefined) {
+            const targetBlock = content[change.blockIndex]
+            if (
+              targetBlock !== undefined
+              && typeof targetBlock !== 'string'
+              && targetBlock.type === 'tool_result'
+              && Array.isArray(targetBlock.content)
+            ) {
+              const nextContent: NormalizedContentBlock[] = [...content]
+              const nextSubContent = [...targetBlock.content]
+              nextSubContent[change.subIndex] = change.replacement
+              nextContent[change.blockIndex] = { ...targetBlock, content: nextSubContent }
+              content = nextContent
+            }
+          } else {
+            const nextContent: NormalizedContentBlock[] = [...content]
+            nextContent[change.blockIndex] = change.replacement
+            content = nextContent
+          }
+        }
+        revisedMessage.content = content
+      }
+
+      // Idempotence guard: an already-applied revision is a no-op.
+      if (canonicalJSON(currentEffectiveRecord.message.content) === canonicalJSON(revisedMessage.content)) {
         continue
       }
       const newRecord: NewRecord = {
         recordId: crypto.randomUUID(),
-        message: currentMessage,
+        message: revisedMessage,
         actor: { kind: 'main' },
       }
       const contextUpdate = buildReviseContext(
@@ -1570,46 +1620,47 @@ export class Agent {
       // ignore
     }
 
-    // #195 review P2: serialize with an in-flight accepted-input checkpoint.
-    // Never start a second checkpoint operation for the same input while the
-    // first write is still unconfirmed; if it rejects, close propagates that
-    // same failure without creating another operationId.
-    if (this.pendingAcceptedInput) {
-      await this.pendingAcceptedInput
-    }
-
     const timeoutMs = this.cfg.sessionCloseTimeoutMs ?? 5000
-    if (timeoutMs === 0) return
-    if (this.cfg.persistSession === false || this.history.length === 0) return
+    if (timeoutMs === 0 || this.cfg.persistSession === false) return
 
-    // v4 §8.2（评审 R9）：close 等待写入完成——失败/超时向宿主暴露，不吞。
-    // checkpoint 失败原样传播（含 CoordinatorUnknownError——携带原 prepared 供
-    // query/retry 恢复）；超时抛 SessionCloseTimeoutError（写入可能仍在后台落盘：
-    // 先 query 回执再决定重试，不盲目重发）。
+    const pendingInput = this.pendingAcceptedInput
+    if (!pendingInput && this.history.length === 0) return
+
     let timerHandle: ReturnType<typeof setTimeout> | undefined
-    // R22/R26：completion 句柄——追踪整个 checkpoint 生命周期（含「超时时尚未
-    // prepare、之后仍会 prepare+提交」的场景）。R26：恢复句柄绑定**本次**尝试的
-    // lifecycle 持有者——本次未 prepare 时绝不携带任何历史操作句柄（防串号。
     const attempt: { prepared?: PreparedOperation } = {}
-    const checkpoint = this.persistCheckpoint(attempt)
+    const pendingPrepared = pendingInput ? this.inFlightCheckpointPrepared : undefined
+    // When an input checkpoint is already in flight, close tracks THAT exact
+    // operation instead of creating a second checkpoint. The same close timeout
+    // budget and recovery handles apply to the wait itself.
+    const checkpoint: Promise<OperationReceipt | undefined> = pendingInput
+      ?? this.persistCheckpoint(attempt)
     const completion: Promise<CheckpointCompletion> = checkpoint.then(
-      (receipt) => ({ status: 'committed' as const, receipt, prepared: attempt.prepared }),
-      (error: unknown) => ({ status: 'failed' as const, error, prepared: attempt.prepared }),
+      (receipt) => ({
+        status: 'committed' as const,
+        receipt,
+        prepared: pendingInput ? pendingPrepared : attempt.prepared,
+      }),
+      (error: unknown) => ({
+        status: 'failed' as const,
+        error,
+        prepared: pendingInput ? pendingPrepared : attempt.prepared,
+      }),
     )
     const timer = new Promise<never>((_, reject) => {
       timerHandle = setTimeout(
-        () => reject(new SessionCloseTimeoutError(this.sid, timeoutMs, this.inFlightCheckpointPrepared, completion)),
+        () => reject(new SessionCloseTimeoutError(
+          this.sid,
+          timeoutMs,
+          pendingInput ? pendingPrepared : this.inFlightCheckpointPrepared,
+          completion,
+        )),
         timeoutMs,
       )
     })
     try {
       await Promise.race([checkpoint, timer])
     } finally {
-      // PR review P2: a ref'd timer that lost the race would keep the Node
-      // process (and repeated close() calls) alive until it fired.
       clearTimeout(timerHandle)
-      // Timer won → the checkpoint may still reject later; never unhandled
-      //（completion 已挂 onRejected——此 catch 为二重保险）。
       checkpoint.catch(() => {})
     }
   }
