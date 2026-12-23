@@ -45,7 +45,9 @@ import { WriteCoordinator } from './store/coordinator.js'
 import { CommittedMessageIndex } from './store/index-map.js'
 import { prepareOperation } from './store/prepare.js'
 import { planAndCommitCompact } from './store/compact-commit.js'
-import type { NewRecord, SessionOwnership, PreparedOperation, OperationReceipt } from './store/types.js'
+import { buildReviseContext } from './store/session-manager.js'
+import { canonicalJSON } from './store/fingerprint.js'
+import type { MessageRecord, NewRecord, SessionOwnership, PreparedOperation, OperationReceipt } from './store/types.js'
 import { OwnershipMismatchError, SessionConflictError, SessionNotFoundError, SessionCloseTimeoutError, type CheckpointCompletion } from './store/errors.js'
 import type { SessionMetadata } from './session.js'
 import { SnapshotEngine } from './snapshot/index.js'
@@ -861,6 +863,8 @@ export class Agent {
     }
 
     // Run the engine (try/finally ensures persistence even on abort)
+    const preSubmitSnapshot = engine.snapshot()
+    let inputSubmissionFailed = false
     let inFlightError: unknown
     try {
       for await (const event of engine.submitMessage(input)) {
@@ -876,15 +880,29 @@ export class Agent {
           // write. Blocked or immediately-aborted queries never reach this
           // point, so they leave no register-only empty row (the old
           // persistCheckpoint invariant). Idempotent via v4Registered.
-          await this.ensureV4Registered()
-          // #195: persist the accepted user message immediately instead of
-          // waiting for the final checkpoint after a long query. The engine
-          // has already accepted the input (hooks passed); its history now
-          // contains the user message, so commit that prefix before any model
-          // or tool work starts. The final checkpoint later commits only the
-          // assistant/tool records that were not part of this prefix.
-          this.history = engine.getMessages()
-          const receipt = await this.persistAcceptedInput()
+          let receipt: OperationReceipt | undefined
+          try {
+            await this.ensureV4Registered()
+            // #195: persist the accepted user message immediately instead of
+            // waiting for the final checkpoint after a long query. The engine
+            // has already accepted the input (hooks passed); its history now
+            // contains the user message, so commit that prefix before any model
+            // or tool work starts. The final checkpoint later commits only the
+            // assistant/tool records that were not part of this prefix.
+            this.history = engine.getMessages()
+            receipt = await this.persistAcceptedInput()
+          } catch (error) {
+            // #195 review P1: the user event was never exposed to the host.
+            // Roll back engine + Agent history to the pre-submit state and skip
+            // the final checkpoint so neither finally, close(), nor the next
+            // turn can implicitly commit this unconfirmed input under a new
+            // operationId. A CoordinatorUnknownError still carries its original
+            // `prepared` for explicit query/retry recovery by the host.
+            inputSubmissionFailed = true
+            engine.restore(preSubmitSnapshot)
+            this.history = engine.getMessages()
+            throw error
+          }
           this.messageLog.push({
             type: 'user',
             message: { role: 'user', content: input },
@@ -919,25 +937,27 @@ export class Agent {
       this.lastInputTokens = engineState.lastInputTokens
       this.lastOutputTokens = engineState.lastOutputTokens
 
-      try {
-        // 评审 R1/R12：引擎全部自动压缩的原文快照 → 依次提交 §4.2 compact 操作
-        // （post = 下一快照 ?? 当前 history——不依长度猜测；兼容缺该方法的旧引擎 mock）
-        const captures = typeof engine.consumePreCompactCaptures === 'function'
-          ? engine.consumePreCompactCaptures()
-          : []
-        for (let idx = 0; idx < captures.length; idx++) {
-          const postState = captures[idx + 1] ?? this.history
-          await this.commitCompactOperation(captures[idx]!, postState)
-        }
-        await this.persistCheckpoint()
-      } catch (saveErr) {
-        if (inFlightError) {
-          // spec §7 masking guard: the original error always wins; the
-          // checkpoint failure is logged, never thrown over it.
-          this.sink.error('[session] checkpoint failed (original error preserved)',
-            { errorType: stableErrorType(saveErr) }, saveErr)
-        } else {
-          throw saveErr
+      if (!inputSubmissionFailed) {
+        try {
+          // 评审 R1/R12：引擎全部自动压缩的原文快照 → 依次提交 §4.2 compact 操作
+          // （post = 下一快照 ?? 当前 history——不依长度猜测；兼容缺该方法的旧引擎 mock）
+          const captures = typeof engine.consumePreCompactCaptures === 'function'
+            ? engine.consumePreCompactCaptures()
+            : []
+          for (let idx = 0; idx < captures.length; idx++) {
+            const postState = captures[idx + 1] ?? this.history
+            await this.commitCompactOperation(captures[idx]!, postState)
+          }
+          await this.persistCheckpoint()
+        } catch (saveErr) {
+          if (inFlightError) {
+            // spec §7 masking guard: the original error always wins; the
+            // checkpoint failure is logged, never thrown over it.
+            this.sink.error('[session] checkpoint failed (original error preserved)',
+              { errorType: stableErrorType(saveErr) }, saveErr)
+          } else {
+            throw saveErr
+          }
         }
       }
     }
@@ -1135,6 +1155,85 @@ export class Agent {
   }
 
   /**
+   * Explicitly revise already-committed messages whose content changed in
+   * memory after their early checkpoint (issue #195 review P2 — request-body
+   * image stripping replaces blocks with text placeholders while keeping the
+   * same message id). CommittedMessageIndex dedups by message id, so without
+   * this the stored context would keep the original image and resend it after
+   * resume. Each revision keeps the original id/timestamp/_snapshot and
+   * replaces the effective context entry in place via buildReviseContext.
+   */
+  private async reviseModifiedCommittedMessages(): Promise<void> {
+    if (!this.v4store || !this.v4coordinator || !this.v4Index) return
+    const initialState = await this.v4store.loadSession(this.sid)
+    if (!initialState || !initialState.currentBranchId) return
+    const initialBranch = initialState.branches.find((b) => b.branchId === initialState.currentBranchId)
+    if (!initialBranch || initialBranch.effective.length === 0) return
+
+    const currentById = new Map<string, NormalizedMessageParam>()
+    for (const message of this.history) {
+      const id = (message as { id?: string }).id
+      if (id !== undefined) currentById.set(id, message)
+    }
+
+    const effectiveRecords = await this.v4store.loadRecords(this.sid, initialBranch.effective)
+    const changedMessageIds: string[] = []
+    for (const record of effectiveRecords) {
+      if (record === null) continue
+      const current = currentById.get(record.messageId)
+      if (current === undefined) continue
+      if (canonicalJSON(current.content) !== canonicalJSON(record.message.content)) {
+        changedMessageIds.push(record.messageId)
+      }
+    }
+    if (changedMessageIds.length === 0) return
+
+    for (const messageId of changedMessageIds) {
+      // Reload after each own revision so the next contextUpdate is computed
+      // from the latest branch context / effective record ids.
+      const state = await this.v4store.loadSession(this.sid)
+      if (!state || !state.currentBranchId) return
+      if (state.revision !== this.v4Revision) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      const branch = state.branches.find((b) => b.branchId === state.currentBranchId)
+      if (!branch) continue
+      const records = await this.v4store.loadRecords(this.sid, branch.records)
+      const recordMap = new Map<string, MessageRecord>()
+      for (const record of records) {
+        if (record !== null) recordMap.set(record.recordId, record)
+      }
+      const currentRecordId = branch.effective.find(
+        (rid) => recordMap.get(rid)?.messageId === messageId,
+      )
+      const currentMessage = currentById.get(messageId)
+      if (currentRecordId === undefined || currentMessage === undefined) continue
+      const newRecord: NewRecord = {
+        recordId: crypto.randomUUID(),
+        message: currentMessage,
+        actor: { kind: 'main' },
+      }
+      const contextUpdate = buildReviseContext(
+        branch, currentRecordId, newRecord.recordId, messageId, recordMap,
+      )
+      const receipt = await this.v4coordinator.execute(this.sid, {
+        kind: 'revise',
+        expectedRevision: this.v4Revision,
+        changeSet: {
+          kind: 'revise',
+          branchId: branch.branchId,
+          messageId,
+          newRecord,
+          contextUpdate,
+        },
+      })
+      this.v4Index.apply([newRecord])
+      this.v4Revision = receipt.revision ?? this.v4Revision
+      this.sessionRevision = this.v4Revision
+    }
+  }
+
+  /**
    * Persist the current history as a session checkpoint (v4, issue #131 P3):
    * WriteCoordinator + CommittedMessageIndex incremental diff. Without a
    * store the agent is ephemeral (no persistence). Conflicts propagate;
@@ -1165,6 +1264,9 @@ export class Agent {
           throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
         }
       }
+      // Content-changed committed messages (e.g. image stripping) need an
+      // explicit revise before the id-only incremental diff below.
+      await this.reviseModifiedCommittedMessages()
       // Incremental diff → only new records
       const newRecords = this.v4Index.diff(this.history, (message) => ({
         recordId: crypto.randomUUID(),

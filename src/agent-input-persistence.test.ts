@@ -1,15 +1,22 @@
 import { describe, expect, it } from 'vitest'
 import { Agent } from './agent.js'
 import { InMemorySessionStore } from './store/in-memory.js'
-import { WriteCoordinator } from './store/coordinator.js'
+import { CoordinatorUnknownError, WriteCoordinator } from './store/coordinator.js'
 import { WriteNotAuthorizedError } from './store/errors.js'
-import type { SDKUserMessage } from './types.js'
+import type { OperationReceipt, PreparedOperation } from './store/types.js'
+import type { SnapshotEngine } from './snapshot/index.js'
+import type { AgentOptions, ContentBlockParam, SDKMessage, SDKUserMessage } from './types.js'
 import type {
+  CreateMessageParams,
   CreateMessageResponse,
   LLMProvider,
   NormalizedMessageParam,
   StreamChunk,
 } from './providers/types.js'
+
+function injectProvider(agent: Agent, provider: LLMProvider): void {
+  ;(agent as unknown as { provider: LLMProvider }).provider = provider
+}
 
 function textProvider(onRequest?: (messages: NormalizedMessageParam[]) => void): LLMProvider {
   return {
@@ -17,7 +24,7 @@ function textProvider(onRequest?: (messages: NormalizedMessageParam[]) => void):
     async createMessage(): Promise<CreateMessageResponse> {
       throw new Error('not used')
     },
-    async *createMessageStream(params): AsyncGenerator<StreamChunk> {
+    async *createMessageStream(params: CreateMessageParams): AsyncGenerator<StreamChunk> {
       onRequest?.(params.messages)
       yield { type: 'text', index: 0, delta: 'done' }
       yield { type: 'done', index: -1 }
@@ -29,7 +36,7 @@ function makeAgent(
   store: InMemorySessionStore,
   coordinator: WriteCoordinator,
   sessionId: string,
-  extra: Record<string, unknown> = {},
+  extra: Partial<AgentOptions> = {},
 ): Agent {
   return new Agent({
     model: 'test-model',
@@ -53,52 +60,101 @@ function textOf(message: NormalizedMessageParam): string {
       .join('')
 }
 
+function hasImage(messages: NormalizedMessageParam[]): boolean {
+  return messages.some((message) =>
+    Array.isArray(message.content) && message.content.some((block) => block.type === 'image'),
+  )
+}
+
+async function drain(agent: Agent, prompt: Parameters<Agent['query']>[0]): Promise<SDKMessage[]> {
+  const events: SDKMessage[] = []
+  for await (const event of agent.query(prompt)) events.push(event)
+  return events
+}
+
+function requireSingleUserEvent(events: SDKMessage[]): SDKUserMessage {
+  const users = events.filter((event): event is SDKUserMessage => event.type === 'user')
+  if (users.length !== 1) throw new Error(`expected one user event, got ${users.length}`)
+  return users[0]!
+}
+
+async function seedUserMessage(
+  sessionId: string,
+  coordinator: WriteCoordinator,
+  text: string,
+): Promise<void> {
+  await coordinator.execute(sessionId, {
+    kind: 'checkpoint',
+    expectedRevision: null,
+    changeSet: {
+      kind: 'checkpoint',
+      branchId: 'b1',
+      metadataPatch: {},
+      newRecords: [{
+        recordId: crypto.randomUUID(),
+        message: { id: crypto.randomUUID(), role: 'user', content: text },
+        actor: { kind: 'main' },
+      }],
+    },
+  })
+}
+
+class FailFirstRetryCoordinator extends WriteCoordinator {
+  readonly attempts: PreparedOperation[] = []
+
+  override async retry(sessionId: string, prepared: PreparedOperation): Promise<OperationReceipt> {
+    this.attempts.push(prepared)
+    if (this.attempts.length === 1) {
+      throw new CoordinatorUnknownError(sessionId, prepared, new Error('injected pre-write failure'))
+    }
+    return super.retry(sessionId, prepared)
+  }
+}
+
 describe('durable accepted input (issue #195)', () => {
   it('checkpoints the accepted user message before the provider call and exposes its receipt', async () => {
     const store = new InMemorySessionStore()
     const coordinator = new WriteCoordinator({ store })
     const sessionId = 'durable-before-provider'
-    let contextAtProviderCall: NormalizedMessageParam[] | null = null
+    const captured: { context: NormalizedMessageParam[] | null } = { context: null }
 
     const agent = makeAgent(store, coordinator, sessionId, {
-      snapshotEngine: { track: async () => 'before-hash' },
+      snapshotEngine: { track: async () => 'before-hash' } as unknown as SnapshotEngine,
     })
-    ;(agent as any).provider = {
+    const inner = textProvider()
+    injectProvider(agent, {
       apiType: 'anthropic-messages',
       async createMessage(): Promise<CreateMessageResponse> {
         throw new Error('not used')
       },
-      async *createMessageStream(): AsyncGenerator<StreamChunk> {
+      async *createMessageStream(params: CreateMessageParams): AsyncGenerator<StreamChunk> {
         const state = await store.loadSession(sessionId)
-        contextAtProviderCall = state
+        captured.context = state
           ? await store.loadContext(sessionId, state.currentBranchId)
           : null
-        yield { type: 'text', index: 0, delta: 'done' }
-        yield { type: 'done', index: -1 }
+        yield* inner.createMessageStream!(params)
       },
-    }
+    })
 
-    const events: any[] = []
-    for await (const event of agent.query('remember this input')) events.push(event)
+    const events = await drain(agent, 'remember this input')
 
-    const userEvent = events.find((event) => event.type === 'user') as SDKUserMessage & {
-      persisted?: boolean
-      operationId?: string
-      revision?: number
-    }
-    expect(userEvent).toBeDefined()
+    const userEvent = requireSingleUserEvent(events)
+    const contextAtProviderCall = captured.context
     expect(contextAtProviderCall).not.toBeNull()
-    expect(contextAtProviderCall!.filter((message) => message.role === 'user').map(textOf))
+    if (contextAtProviderCall === null) throw new Error('provider context not captured')
+    expect(contextAtProviderCall.filter((message) => message.role === 'user').map(textOf))
       .toEqual(['remember this input'])
-    expect(contextAtProviderCall![0]._snapshot).toEqual({ beforeHash: 'before-hash' })
+    expect(contextAtProviderCall[0]?._snapshot).toEqual({ beforeHash: 'before-hash' })
     expect(userEvent.persisted).toBe(true)
     expect(userEvent.operationId).toBeTruthy()
     expect(userEvent.revision).toBe(1)
-    const receipt = await coordinator.query(sessionId, userEvent.operationId!)
+    if (!userEvent.operationId) throw new Error('operationId missing')
+    const receipt = await coordinator.query(sessionId, userEvent.operationId)
     expect(receipt?.kind).toBe('checkpoint')
 
     const state = await store.loadSession(sessionId)
-    const context = await store.loadContext(sessionId, state!.currentBranchId)
+    if (!state) throw new Error('session not persisted')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
     expect(context.map(textOf)).toEqual(['remember this input', 'done'])
   })
 
@@ -111,7 +167,7 @@ describe('durable accepted input (issue #195)', () => {
 
     let expired = false
     const agent = makeAgent(store, coordinatorA, sessionId)
-    ;(agent as any).provider = {
+    injectProvider(agent, {
       apiType: 'anthropic-messages',
       async createMessage(): Promise<CreateMessageResponse> {
         throw new Error('not used')
@@ -126,17 +182,14 @@ describe('durable accepted input (issue #195)', () => {
         yield { type: 'text', index: 0, delta: 'continued' }
         yield { type: 'done', index: -1 }
       },
-    }
+    })
 
-    await expect((async () => {
-      for await (const _event of agent.query('long running task')) {
-        // drain until the fenced final checkpoint rejects
-      }
-    })()).rejects.toThrow(WriteNotAuthorizedError)
+    await expect(drain(agent, 'long running task')).rejects.toThrow(WriteNotAuthorizedError)
 
     const persisted = await store.loadSession(sessionId)
     expect(persisted).not.toBeNull()
-    const persistedContext = await store.loadContext(sessionId, persisted!.currentBranchId)
+    if (!persisted) throw new Error('session missing')
+    const persistedContext = await store.loadContext(sessionId, persisted.currentBranchId)
     expect(persistedContext.map((message) => [message.role, textOf(message)])).toEqual([
       ['user', 'long running task'],
     ])
@@ -145,22 +198,172 @@ describe('durable accepted input (issue #195)', () => {
     const coordinatorB = new WriteCoordinator({ store, fencing: { identity: authB } })
     const resumed = makeAgent(store, coordinatorB, sessionId, { resume: sessionId })
     const resumedRequests: NormalizedMessageParam[][] = []
-    ;(resumed as any).provider = textProvider((messages) => resumedRequests.push(messages))
+    injectProvider(resumed, textProvider((messages) => resumedRequests.push(messages)))
 
-    for await (const _event of resumed.query('continue')) {
-      // drain resumed query
-    }
+    await drain(resumed, 'continue')
 
     expect(resumedRequests).toHaveLength(1)
     expect(JSON.stringify(resumedRequests[0]).match(/long running task/g)).toHaveLength(1)
     expect(JSON.stringify(resumedRequests[0]).match(/continue/g)).toHaveLength(1)
 
     const finalState = await store.loadSession(sessionId)
-    const finalContext = await store.loadContext(sessionId, finalState!.currentBranchId)
+    if (!finalState) throw new Error('final session missing')
+    const finalContext = await store.loadContext(sessionId, finalState.currentBranchId)
     expect(finalContext.map((message) => [message.role, textOf(message)])).toEqual([
       ['user', 'long running task'],
       ['user', 'continue'],
       ['assistant', 'done'],
     ])
+  })
+})
+
+describe('accepted input failure and mutation semantics (issue #195 review)', () => {
+  it('does not resubmit an input whose early checkpoint failed with an unknown result', async () => {
+    const sessionId = 'p1-unknown-input'
+    const store = new InMemorySessionStore()
+    await seedUserMessage(sessionId, new WriteCoordinator({ store }), 'seed')
+
+    const coordinator = new FailFirstRetryCoordinator({ store })
+    let modelCalls = 0
+    const agent = makeAgent(store, coordinator, sessionId, { resume: sessionId })
+    injectProvider(agent, textProvider(() => { modelCalls++ }))
+
+    const events: SDKMessage[] = []
+    await expect((async () => {
+      for await (const event of agent.query('unconfirmed instruction')) events.push(event)
+    })()).rejects.toBeInstanceOf(CoordinatorUnknownError)
+
+    expect(modelCalls).toBe(0)
+    expect(events.filter((event) => event.type === 'user')).toHaveLength(0)
+    expect(coordinator.attempts).toHaveLength(1)
+    const failedOperationId = coordinator.attempts[0]!.operationId
+    expect(await coordinator.query(sessionId, failedOperationId)).toBeNull()
+
+    await agent.close()
+    expect(coordinator.attempts).toHaveLength(1)
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('session missing')
+    expect((await store.loadContext(sessionId, state.currentBranchId)).map(textOf)).toEqual(['seed'])
+
+    // Host observes A was not committed and resends on a fresh session handle.
+    const reopenedCoordinator = new WriteCoordinator({ store })
+    const reopened = makeAgent(store, reopenedCoordinator, sessionId, { resume: sessionId })
+    injectProvider(reopened, textProvider())
+    await drain(reopened, 'unconfirmed instruction')
+
+    const finalState = await store.loadSession(sessionId)
+    if (!finalState) throw new Error('final session missing')
+    expect((await store.loadContext(sessionId, finalState.currentBranchId))
+      .filter((message) => message.role === 'user')
+      .map(textOf)).toEqual(['seed', 'unconfirmed instruction'])
+    expect(await coordinator.query(sessionId, failedOperationId)).toBeNull()
+  })
+
+  it('restores pre-input history after an explicit fencing rejection and survives auth recovery', async () => {
+    const sessionId = 'p1-fencing-input'
+    const auth = { ownerId: 'executor', epoch: 1 }
+    const store = new InMemorySessionStore({ fencing: { initialAuth: auth } })
+    const coordinator = new WriteCoordinator({ store, fencing: { identity: auth } })
+    await seedUserMessage(sessionId, coordinator, 'seed')
+    store.expireAuthorization()
+
+    let modelCalls = 0
+    const agent = makeAgent(store, coordinator, sessionId, { resume: sessionId })
+    injectProvider(agent, textProvider(() => { modelCalls++ }))
+
+    await expect(drain(agent, 'blocked by lease')).rejects.toThrow(WriteNotAuthorizedError)
+    expect(modelCalls).toBe(0)
+    const rejectedState = await store.loadSession(sessionId)
+    if (!rejectedState) throw new Error('session missing')
+    expect((await store.loadContext(sessionId, rejectedState.currentBranchId)).map(textOf)).toEqual(['seed'])
+
+    store.refreshAuthorization(auth)
+    await agent.close()
+    const afterCloseState = await store.loadSession(sessionId)
+    if (!afterCloseState) throw new Error('session missing')
+    expect((await store.loadContext(sessionId, afterCloseState.currentBranchId)).map(textOf)).toEqual(['seed'])
+
+    // Same Agent instance must also have rolled back currentEngine messages.
+    await drain(agent, 'blocked by lease')
+    const finalState = await store.loadSession(sessionId)
+    if (!finalState) throw new Error('final session missing')
+    expect((await store.loadContext(sessionId, finalState.currentBranchId))
+      .filter((message) => message.role === 'user')
+      .map(textOf)).toEqual(['seed', 'blocked by lease'])
+    expect(modelCalls).toBe(1)
+  })
+
+  it('revises an early-persisted image to the stripped placeholder so resume never resends it', async () => {
+    const sessionId = 'p2-stripped-image'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const firstRequests: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinator, sessionId, {
+      apiType: 'openai-completions',
+      maxRequestBodyBytes: 1024,
+      snapshotEngine: { track: async () => 'strip-hash' } as unknown as SnapshotEngine,
+    })
+    injectProvider(agent, {
+      apiType: 'openai-completions',
+      async createMessage(): Promise<CreateMessageResponse> {
+        throw new Error('not used')
+      },
+      async *createMessageStream(params: CreateMessageParams): AsyncGenerator<StreamChunk> {
+        firstRequests.push(params.messages)
+        yield { type: 'text', index: 0, delta: 'answer' }
+        yield { type: 'done', index: -1 }
+      },
+    })
+    const imageInput: ContentBlockParam[] = [
+      { type: 'text', text: 'look at this' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(5000) } },
+    ]
+
+    const firstEvents = await drain(agent, imageInput)
+    const userEvent = requireSingleUserEvent(firstEvents)
+    expect(firstEvents.some((event) => event.type === 'system' && event.subtype === 'warning')).toBe(true)
+    expect(firstRequests).toHaveLength(1)
+    expect(hasImage(firstRequests[0]!)).toBe(false)
+
+    const firstState = await store.loadSession(sessionId)
+    if (!firstState) throw new Error('first state missing')
+    const persistedUser = (await store.loadContext(sessionId, firstState.currentBranchId))
+      .find((message) => message.id === userEvent.uuid)
+    if (!persistedUser) throw new Error('persisted user missing')
+    expect(hasImage([persistedUser])).toBe(false)
+    expect(textOf(persistedUser)).toContain('removed to fit request size limit')
+    expect(persistedUser.timestamp).toBe(userEvent.timestamp)
+    expect(persistedUser._snapshot).toEqual({ beforeHash: 'strip-hash' })
+
+    // Resume with the default (large) body limit: the removed image must not reappear.
+    const resumeRequests: NormalizedMessageParam[][] = []
+    const resumed = makeAgent(store, new WriteCoordinator({ store }), sessionId, {
+      resume: sessionId,
+      apiType: 'openai-completions',
+    })
+    injectProvider(resumed, {
+      apiType: 'openai-completions',
+      async createMessage(): Promise<CreateMessageResponse> {
+        throw new Error('not used')
+      },
+      async *createMessageStream(params: CreateMessageParams): AsyncGenerator<StreamChunk> {
+        resumeRequests.push(params.messages)
+        yield { type: 'text', index: 0, delta: 'continued' }
+        yield { type: 'done', index: -1 }
+      },
+    })
+    await drain(resumed, 'continue')
+
+    expect(resumeRequests).toHaveLength(1)
+    expect(hasImage(resumeRequests[0]!)).toBe(false)
+    expect(JSON.stringify(resumeRequests[0])).toContain('removed to fit request size limit')
+
+    const finalState = await store.loadSession(sessionId)
+    if (!finalState) throw new Error('final state missing')
+    const finalContext = await store.loadContext(sessionId, finalState.currentBranchId)
+    expect(finalContext.filter((message) => message.id === userEvent.uuid)).toHaveLength(1)
+    const branch = finalState.branches.find((item) => item.branchId === finalState.currentBranchId)!
+    const effectiveRecords = await store.loadRecords(sessionId, branch.effective)
+    expect(effectiveRecords.filter((record) => record?.messageId === userEvent.uuid)).toHaveLength(1)
   })
 })
