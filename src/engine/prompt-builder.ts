@@ -6,26 +6,18 @@
  */
 
 import type { QueryEngineConfig } from '../types.js'
-import { getCurrentDateBlock, getSystemContext } from '../utils/context.js'
+import { getCurrentDateLines, getSystemContext, getSystemContextParts } from '../utils/context.js'
 import { loadAgentsMd } from '../utils/agents-md.js'
 import { formatSkillsForSystemPrompt } from '../skills/registry.js'
 import { SYSTEM_PROMPTS, resolvePrompt } from '../prompts/system-prompts.js'
 import { truncateForCatalog } from '../tools/helpers.js'
 
 /**
- * Build the environment portion of the system prompt.
- * Includes: system context, skills, subagent definitions, AGENTS.md.
+ * Build the environment sections after the <environment> block:
+ * skills, subagent definitions, deferred tools, and AGENTS.md.
  */
-export async function buildEnvironmentPrompt(config: QueryEngineConfig): Promise<string> {
+async function buildEnvironmentExtraParts(config: QueryEngineConfig): Promise<string[]> {
   const parts: string[] = []
-
-  // Environment block (<env> XML with model identity, platform, etc.)
-  try {
-    const sysCtx = await getSystemContext(config.runtime.cwd, config.runtime.model)
-    if (sysCtx) parts.push(sysCtx)
-  } catch {
-    // Context is best-effort
-  }
 
   // Add skills — verbose XML format builds a complete cognitive map for the model
   const skillsXml = formatSkillsForSystemPrompt(
@@ -94,38 +86,67 @@ export async function buildEnvironmentPrompt(config: QueryEngineConfig): Promise
     parts.push(agentsMdContent)
   }
 
+  return parts
+}
+
+/**
+ * Build the environment portion of the system prompt.
+ * Includes: system context (with runtime date), skills, subagent definitions, AGENTS.md.
+ */
+export async function buildEnvironmentPrompt(
+  config: QueryEngineConfig,
+  now: Date = new Date(),
+): Promise<string> {
+  const parts: string[] = []
+
+  // Environment block (<environment> XML with model identity, platform, date, etc.)
+  // getSystemContextParts only catches git errors internally; keep this guard for
+  // best-effort behavior matching the previous implementation.
+  try {
+    const sysCtx = await getSystemContext(config.runtime.cwd, config.runtime.model, now)
+    if (sysCtx) parts.push(sysCtx)
+  } catch {
+    // Context is best-effort
+  }
+
+  parts.push(...await buildEnvironmentExtraParts(config))
   return parts.join('\n\n')
 }
 
-export interface SystemPromptParts {
-  staticPrompt: string
+interface SystemPromptParts {
+  beforeDate: string
+  afterDate: string
 }
 
 /**
- * Build the static portion of the system prompt once per query:
- * base prompt + environment + optional appendPrompt.
+ * Build the static prompt segments once per query, split around the runtime
+ * date lines inside <environment>.
  */
 export async function buildSystemPromptParts(config: QueryEngineConfig): Promise<SystemPromptParts> {
   const basePrompt = resolvePrompt(config.resolved.definition.prompt) ?? SYSTEM_PROMPTS.default
-  const envPrompt = await buildEnvironmentPrompt(config)
+  const envParts = await getSystemContextParts(config.runtime.cwd, config.runtime.model)
+  const extraParts = await buildEnvironmentExtraParts(config)
 
-  let staticPrompt = basePrompt + '\n\n' + envPrompt
+  const beforeDate = basePrompt + '\n\n' + envParts.beforeDate
+  let afterDate = [envParts.afterDate, ...extraParts].join('\n\n')
   if (config.resolved.definition.appendPrompt) {
-    staticPrompt += '\n\n' + config.resolved.definition.appendPrompt
+    afterDate += '\n\n' + config.resolved.definition.appendPrompt
   }
 
-  return { staticPrompt }
+  return { beforeDate, afterDate }
 }
 
 /**
- * Render a system prompt from pre-built parts, appending a fresh date block.
+ * Render a system prompt from pre-built parts, inserting the fresh date lines
+ * at their position inside <environment>.
  */
 export function renderSystemPrompt(parts: SystemPromptParts, now: Date = new Date()): string {
-  return parts.staticPrompt + '\n\n' + getCurrentDateBlock(now)
+  return parts.beforeDate + getCurrentDateLines(now) + parts.afterDate
 }
 
 /**
- * Build the full system prompt: base prompt + environment + optional appendPrompt + current date.
+ * Build the full system prompt: base prompt + environment + optional appendPrompt,
+ * with runtime date lines placed inside <environment>.
  */
 export async function buildSystemPrompt(config: QueryEngineConfig, now: Date = new Date()): Promise<string> {
   return renderSystemPrompt(await buildSystemPromptParts(config), now)

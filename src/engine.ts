@@ -505,7 +505,7 @@ export class QueryEngine {
           const streamFn = () => this.provider.createMessageStream!({
             model: this.config.runtime.model,
             maxTokens: this.config.runtime.maxTokens,
-            system: systemPrompt,
+            system: renderSystemPrompt(promptParts),
             messages: apiMessages,
             tools: tools.length > 0 ? tools : undefined,
             thinking: toSeamThinking(this.config.thinking),
@@ -599,7 +599,7 @@ export class QueryEngine {
               return this.provider.createMessage({
                 model: this.config.runtime.model,
                 maxTokens: Math.min(this.config.runtime.maxTokens, MAX_TOKENS_NON_STREAMING),
-                system: systemPrompt,
+                system: renderSystemPrompt(promptParts),
                 messages: apiMessages,
                 tools: tools.length > 0 ? tools : undefined,
                 thinking: toSeamThinking(this.config.thinking),

@@ -6,6 +6,7 @@
  * - Working directory
  * - Git repo status
  * - Platform
+ * - Runtime date (local YYYY-MM-DD + timezone + UTC offset)
  *
  * Project instructions (AGENTS.md) are handled separately by agents-md.ts.
  */
@@ -14,6 +15,9 @@ import { execFile } from 'child_process'
 import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
+
+const DATE_GUIDANCE =
+  'Use this runtime date as the sole source of truth when interpreting relative dates such as "today", "tomorrow", "this week", or "this month". Dates in conversation history, compacted summaries, and memory are historical context from their original time and must not override this runtime date. If the user explicitly specifies a business date or timezone for a request, follow the user\'s explicit instruction for that request.'
 
 /**
  * Check whether a directory is inside a git repository.
@@ -31,26 +35,16 @@ async function isGitRepo(cwd: string): Promise<boolean> {
 }
 
 /**
- * Get system context for the system prompt.
+ * Resolve the static environment fields once, split around the runtime date lines.
  *
- * Outputs an <environment> XML block containing the model identity line,
- * a brief preamble, and the environment fields — mirroring OpenCode's
- * environment injection format.
- *
- * Example output:
- *
- *   <environment>
- *   You are powered by the model named claude-sonnet-4-6.
- *   Here is some useful information about the environment you are running in:
- *   Working directory: /Users/zero/project
- *   Is directory a git repo: yes
- *   Platform: darwin
- *   </environment>
+ * `beforeDate` ends with the newline immediately before `Today's date: ...`;
+ * `afterDate` starts with the newline before `</environment>`.
  */
-export async function getSystemContext(cwd: string, model?: string): Promise<string> {
-  const lines: string[] = []
-
-  lines.push('<environment>')
+export async function getSystemContextParts(
+  cwd: string,
+  model?: string,
+): Promise<{ beforeDate: string; afterDate: string }> {
+  const lines: string[] = ['<environment>']
   if (model) {
     lines.push(`You are powered by the model named ${model}.`)
   }
@@ -58,9 +52,28 @@ export async function getSystemContext(cwd: string, model?: string): Promise<str
   lines.push(`Working directory: ${cwd}`)
   lines.push(`Is directory a git repo: ${await isGitRepo(cwd) ? 'yes' : 'no'}`)
   lines.push(`Platform: ${process.platform}`)
-  lines.push('</environment>')
 
-  return lines.join('\n')
+  return {
+    beforeDate: lines.join('\n') + '\n',
+    afterDate: '\n</environment>',
+  }
+}
+
+/**
+ * Get system context for the system prompt.
+ *
+ * Outputs one <environment> XML block containing model identity, environment
+ * fields, runtime date, and date-priority guidance. Existing callers may keep
+ * passing only `(cwd, model)`; `now` and `timeZone` are optional test seams.
+ */
+export async function getSystemContext(
+  cwd: string,
+  model?: string,
+  now: Date = new Date(),
+  timeZone?: string | null,
+): Promise<string> {
+  const parts = await getSystemContextParts(cwd, model)
+  return parts.beforeDate + getCurrentDateLines(now, timeZone) + parts.afterDate
 }
 
 function normalizeUtcOffset(value: string): string {
@@ -84,15 +97,26 @@ function parseOffsetMinutes(value: string): number {
   return sign * (Number(match[2]) * 60 + Number(match[3]))
 }
 
-/**
- * Build the runtime <current_date> block.
- *
- * Contains only the local date, IANA timezone, and UTC offset — no time of day.
- */
-export function getCurrentDateBlock(
-  now: Date = new Date(),
-  timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-): string {
+function formatOffsetMinutes(totalMinutes: number): string {
+  const sign = totalMinutes >= 0 ? '+' : '-'
+  const abs = Math.abs(totalMinutes)
+  const hours = String(Math.floor(abs / 60)).padStart(2, '0')
+  const minutes = String(abs % 60).padStart(2, '0')
+  return `UTC${sign}${hours}:${minutes}`
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function formatDateLines(date: string, zoneLabel: string, offset: string): string {
+  return [
+    `Today's date: ${date} (${zoneLabel}, ${offset})`,
+    DATE_GUIDANCE,
+  ].join('\n')
+}
+
+function getIanaDateLines(now: Date, timeZone: string): string {
   const dateParts = new Intl.DateTimeFormat('en-US', {
     timeZone,
     year: 'numeric',
@@ -106,7 +130,7 @@ export function getCurrentDateBlock(
   const date = `${get('year')}-${get('month')}-${get('day')}`
 
   // Resolve the offset at local noon of this local date, not at `now`.
-  // The block is therefore a pure function of (local date, timezone), so
+  // The line is therefore a pure function of (local date, timezone), so
   // same-day turns stay byte-identical even on DST transition days.
   const noonAsUtc = Date.UTC(year, month - 1, day, 12, 0, 0)
   let noonInstant = noonAsUtc
@@ -114,11 +138,43 @@ export function getCurrentDateBlock(
     noonInstant = noonAsUtc - parseOffsetMinutes(offsetNameAt(new Date(noonInstant), timeZone)) * 60_000
   }
   const offset = normalizeUtcOffset(offsetNameAt(new Date(noonInstant), timeZone))
+  return formatDateLines(date, timeZone, offset)
+}
 
-  return [
-    '<current_date>',
-    `Today's date: ${date} (${timeZone}, ${offset})`,
-    'Use this runtime date as the sole source of truth when interpreting relative dates such as "today", "tomorrow", "this week", or "this month". Dates in conversation history, compacted summaries, and memory are historical context from their original time and must not override this runtime date. If the user explicitly specifies a business date or timezone for a request, follow the user\'s explicit instruction for that request.',
-    '</current_date>',
-  ].join('\n')
+function getLocalFallbackDateLines(now: Date): string {
+  const year = now.getFullYear()
+  const month = now.getMonth() + 1
+  const day = now.getDate()
+  const date = `${year}-${pad2(month)}-${pad2(day)}`
+
+  // Missing IANA names can occur for fixed-offset TZ values such as TZ=CST-8.
+  // Local Date fields still carry the correct local calendar date; use local
+  // noon to keep the offset stable across a local DST transition day.
+  const localNoon = new Date(year, month - 1, day, 12, 0, 0)
+  const offset = formatOffsetMinutes(-localNoon.getTimezoneOffset())
+  return formatDateLines(date, 'local time', offset)
+}
+
+/**
+ * Build the runtime date lines embedded inside <environment>.
+ *
+ * Contains local YYYY-MM-DD, timezone label, UTC offset, and priority guidance.
+ * A missing IANA timezone falls back to local Date calendar fields, never UTC.
+ */
+export function getCurrentDateLines(
+  now: Date = new Date(),
+  timeZone?: string | null,
+): string {
+  if (timeZone === null || timeZone === '') {
+    return getLocalFallbackDateLines(now)
+  }
+  if (typeof timeZone === 'string') {
+    return getIanaDateLines(now, timeZone)
+  }
+
+  const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone
+  if (resolved && resolved.trim().length > 0) {
+    return getIanaDateLines(now, resolved)
+  }
+  return getLocalFallbackDateLines(now)
 }
