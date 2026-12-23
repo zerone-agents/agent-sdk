@@ -132,6 +132,7 @@ describe('runtime current date in provider requests (issue #194)', () => {
       expect(requests).toHaveLength(2)
       expect(requests[0]!.system).toContain("Today's date: 2026-12-12 (Asia/Shanghai, UTC+08:00)")
       expect(requests[1]!.system).toContain("Today's date: 2026-12-19 (Asia/Shanghai, UTC+08:00)")
+      expect(requests[0]!.system.match(/<current_date>/g)).toHaveLength(1)
       expect(requests[1]!.system.match(/<current_date>/g)).toHaveLength(1)
       expect(requests[1]!.system).not.toContain("Today's date: 2026-12-12")
     } finally {
@@ -159,8 +160,109 @@ describe('runtime current date in provider requests (issue #194)', () => {
       expect(requests).toHaveLength(2)
       expect(requests[0]!.system).toContain("Today's date: 2026-12-12 (Asia/Shanghai, UTC+08:00)")
       expect(requests[1]!.system).toContain("Today's date: 2026-12-13 (Asia/Shanghai, UTC+08:00)")
+      expect(requests[0]!.system.match(/<current_date>/g)).toHaveLength(1)
       expect(requests[1]!.system.match(/<current_date>/g)).toHaveLength(1)
       expect(requests[1]!.system).not.toContain("Today's date: 2026-12-12")
+      expect(JSON.stringify(requests[1]!.messages)).not.toContain('<current_date>')
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('uses the local date when UTC date is one day behind', async () => {
+    vi.setSystemTime(new Date('2026-12-19T23:30:00Z')) // 07:30 Dec 20 Asia/Shanghai
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: CapturedRequest[] = []
+    const agent = await makeAgent(
+      options(store, coordinator, 'utc-session'),
+      captureProvider([textResponse('done')], requests),
+    )
+
+    try {
+      await drain(agent, 'today?')
+      expect(requests[0]!.system).toContain("Today's date: 2026-12-20 (Asia/Shanghai, UTC+08:00)")
+      expect(requests[0]!.system).not.toContain("Today's date: 2026-12-19")
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('uses a fresh date on resume and leaves old dated history untouched', async () => {
+    vi.setSystemTime(new Date('2026-12-12T07:36:00Z'))
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const firstRequests: CapturedRequest[] = []
+    const first = await makeAgent(
+      options(store, coordinator, 'resume-date-session'),
+      captureProvider([textResponse('noted 2026-12-12')], firstRequests),
+    )
+    try {
+      await drain(first, 'remember this happened on 2026-12-12')
+    } finally {
+      await first.close()
+    }
+
+    vi.setSystemTime(new Date('2026-12-19T07:36:00Z'))
+    const resumedRequests: CapturedRequest[] = []
+    const resumed = await makeAgent(
+      options(store, coordinator, 'resume-date-session', [], true),
+      captureProvider([textResponse('done')], resumedRequests),
+    )
+    try {
+      await drain(resumed, 'what day is today?')
+      expect(resumedRequests[0]!.system).toContain("Today's date: 2026-12-19 (Asia/Shanghai, UTC+08:00)")
+      expect(resumedRequests[0]!.system).not.toContain("Today's date: 2026-12-12")
+      expect(JSON.stringify(resumedRequests[0]!.messages)).toContain('2026-12-12')
+      expect(JSON.stringify(resumedRequests[0]!.messages)).not.toContain('<current_date>')
+    } finally {
+      await resumed.close()
+    }
+  })
+
+  it('keeps same-day system prompts byte-identical across turns', async () => {
+    vi.setSystemTime(new Date('2026-12-12T07:36:00Z'))
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: CapturedRequest[] = []
+    const agent = await makeAgent(
+      options(store, coordinator, 'stable-date-session', [clockTool(() => {})]),
+      captureProvider([
+        toolUseResponse('tu-stable', 'ClockTool'),
+        textResponse('done'),
+      ], requests),
+    )
+
+    try {
+      await drain(agent, 'same day')
+      expect(requests).toHaveLength(2)
+      expect(requests[0]!.system).toBe(requests[1]!.system)
+      expect(requests[1]!.system.match(/<current_date>/g)).toHaveLength(1)
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('never injects the runtime date block into persisted history', async () => {
+    vi.setSystemTime(new Date('2026-12-12T15:59:00Z'))
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: CapturedRequest[] = []
+    const agent = await makeAgent(
+      options(store, coordinator, 'isolation-session', [
+        clockTool(() => vi.setSystemTime(new Date('2026-12-12T16:01:00Z'))),
+      ]),
+      captureProvider([
+        toolUseResponse('tu-isolation', 'ClockTool'),
+        textResponse('done'),
+      ], requests),
+    )
+
+    try {
+      await drain(agent, 'original user text')
+      const history = await agent.getMessageHistory()
+      expect(JSON.stringify(history)).toContain('original user text')
+      expect(JSON.stringify(history)).not.toContain('<current_date>')
       expect(JSON.stringify(requests[1]!.messages)).not.toContain('<current_date>')
     } finally {
       await agent.close()
