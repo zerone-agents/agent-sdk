@@ -273,10 +273,14 @@ export class Agent {
     promise: Promise<OperationReceipt | undefined>
     attempt: { prepared?: PreparedOperation }
   }
-  /** True when durable context restoration failed and history must be reloaded before another query. */
+  /** True when local rollback history must be replaced from durable store before the next operation. */
   private historyResyncRequired = false
-  /** Original prepared operation when the failed strip revision had an unknown commit outcome. */
-  private resyncUnknownPrepared?: PreparedOperation
+  /**
+   * Prepared handles whose commit outcome was unknown. Handles stay tracked even
+   * after a not-committed query because the host may still retry the exact handle
+   * later; store CAS prevents a stale retry from overwriting a newer revision.
+   */
+  private readonly pendingUnknownPrepared: PreparedOperation[] = []
 
   /** Per-agent skill registry: defaultRegistry (programmatic) as base + own filesystem overlay. */
   readonly skillRegistry = new SkillRegistry(defaultRegistry)
@@ -824,11 +828,9 @@ export class Agent {
       diagnostics: this.sink,
     })
 
-    // If a prior strip-revision failure could not even read durable context,
-    // never continue on the stale pre-input snapshot: reload before model work.
-    if (await this.ensureHistoryResync()) {
-      this.currentEngine = null
-    }
+    // Resolve any prior unknown commits (including host-retried handles) or
+    // pending durable history reload before issuing another model request.
+    await this.syncSessionStateBeforeWrite()
 
     // Sync from previous engine — external modifications (e.g. revert)
     // may have changed engine.messages without updating this.history
@@ -928,6 +930,7 @@ export class Agent {
             // operationId. A CoordinatorUnknownError still carries its original
             // `prepared` for explicit query/retry recovery by the host.
             skipFinalPersistence = true
+            this.trackUnknownOperation(error)
             engine.restore(preSubmitSnapshot)
             this.history = engine.getMessages()
             throw error
@@ -972,12 +975,12 @@ export class Agent {
             // checkpoint it as ordinary messages: restore the latest durable
             // store context (which also includes any revisions that DID land).
             skipFinalPersistence = true
-            const unknownPrepared = error instanceof CoordinatorUnknownError ? error.prepared : undefined
+            this.trackUnknownOperation(error)
             let restored = false
             if (this.v4store) {
               try {
-                const durableHistory = await this.loadAcceptedDurableHistory(unknownPrepared)
-                engine.restore({ ...engine.snapshot(), messages: durableHistory })
+                await this.syncSessionStateBeforeWrite(true)
+                engine.restore({ ...engine.snapshot(), messages: this.history })
                 this.history = engine.getMessages()
                 restored = true
               } catch {
@@ -988,7 +991,6 @@ export class Agent {
               engine.restore(preSubmitSnapshot)
               this.history = engine.getMessages()
               this.historyResyncRequired = true
-              this.resyncUnknownPrepared = unknownPrepared
             }
             throw error
           }
@@ -1195,38 +1197,65 @@ export class Agent {
     this.sessionRevision = this.v4Revision
   }
 
-  /**
-   * Shared pre-operation guard for query() and compactStream(): if a prior strip
-   * revision failed and its immediate durable read also failed, reload from the
-   * store before any model request or compaction plan is built. Never accepts an
-   * unexplained external revision: after CoordinatorUnknownError we confirm our
-   * exact prepared operation receipt and require state.revision to match either
-   * our last known revision or that receipt's revision.
-   */
-  private async ensureHistoryResync(): Promise<boolean> {
-    if (!this.historyResyncRequired) return false
-    await this.loadAcceptedDurableHistory(this.resyncUnknownPrepared)
-    return true
+  private trackUnknownOperation(error: unknown): void {
+    if (!(error instanceof CoordinatorUnknownError)) return
+    if (this.pendingUnknownPrepared.some((prepared) => prepared.operationId === error.prepared.operationId)) return
+    this.pendingUnknownPrepared.push(error.prepared)
   }
 
-  private async loadAcceptedDurableHistory(
-    unknownPrepared?: PreparedOperation,
-  ): Promise<NormalizedMessageParam[]> {
-    const store = this.v4store
-    if (!store) throw new Error('Cannot resync session history without a store')
-    let confirmedRevision: number | undefined
-    if (unknownPrepared && this.v4coordinator) {
-      const receipt = await this.v4coordinator.query(this.sid, unknownPrepared.operationId)
-      if (receipt !== null) confirmedRevision = receipt.revision
+  /**
+   * Shared pre-operation guard for query(), compactStream() and close():
+   * - Recheck every tracked unknown operationId. When its receipt exists, reload
+   *   context/index/revision only if the current store revision matches THAT
+   *   receipt's revision; remove the handle only after the reload succeeds.
+   * - Keep handles whose query is still null (host retry may come later), but do
+   *   not implicitly resend or adopt unrelated external revisions.
+   * - Reload durable context if a prior fallback left rollback history in memory
+   *   (or forceDurableReload is requested by strip-failure recovery).
+   */
+  private async syncSessionStateBeforeWrite(forceDurableReload = false): Promise<void> {
+    if (this.pendingUnknownPrepared.length === 0 && !this.historyResyncRequired && !forceDurableReload) return
+    if (!this.v4store || !this.v4coordinator) {
+      if (this.historyResyncRequired) throw new Error('Cannot resync session history without a store')
+      return
     }
-    const state = await store.loadSession(this.sid)
-    if (!state) throw new SessionNotFoundError(this.sid)
-    const isLastKnownRevision = state.revision === this.v4Revision
-    const isConfirmedOwnRevision = confirmedRevision !== undefined && state.revision === confirmedRevision
-    if (!isLastKnownRevision && !isConfirmedOwnRevision) {
-      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+    const store = this.v4store
+    const coordinator = this.v4coordinator
+    let reloaded = false
+
+    for (const prepared of [...this.pendingUnknownPrepared]) {
+      const receipt = await coordinator.query(this.sid, prepared.operationId)
+      if (receipt !== null) {
+        await this.loadVerifiedDurableContext(receipt.revision ?? this.v4Revision)
+        const index = this.pendingUnknownPrepared.findIndex((item) => item.operationId === prepared.operationId)
+        if (index >= 0) this.pendingUnknownPrepared.splice(index, 1)
+        reloaded = true
+      }
     }
 
+    const state = await store.loadSession(this.sid)
+    if (!state) throw new SessionNotFoundError(this.sid)
+    if (state.revision !== this.v4Revision) {
+      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+    }
+    if (!reloaded && (forceDurableReload || this.historyResyncRequired)) {
+      await this.loadVerifiedDurableContext(state.revision)
+      reloaded = true
+    }
+    if (reloaded) {
+      // Never let a subsequent query overwrite reloaded history from an old engine.
+      this.currentEngine = null
+    }
+  }
+
+  private async loadVerifiedDurableContext(expectedRevision: number): Promise<void> {
+    const store = this.v4store
+    if (!store) throw new Error('Cannot resync session history without a store')
+    const state = await store.loadSession(this.sid)
+    if (!state) throw new SessionNotFoundError(this.sid)
+    if (state.revision !== expectedRevision) {
+      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+    }
     // Complete all reads before mutating in-memory cursor/index state.
     const durableHistory = state.branches.length > 0
       ? await store.loadContext(this.sid, state.currentBranchId)
@@ -1239,8 +1268,6 @@ export class Agent {
     this.v4Revision = state.revision
     this.sessionRevision = state.revision
     this.historyResyncRequired = false
-    this.resyncUnknownPrepared = undefined
-    return durableHistory
   }
 
   /**
@@ -1475,9 +1502,7 @@ export class Agent {
    */
   async *compactStream(opts?: { protectedQueries?: number; toolProtectedQueries?: number }): AsyncGenerator<SDKCompactMessage> {
     await this.setupDone
-    if (await this.ensureHistoryResync()) {
-      this.currentEngine = null
-    }
+    await this.syncSessionStateBeforeWrite()
     await this.executeHooks('PreCompact')
     let pre: NormalizedMessageParam[] | undefined
     let compacted = false
@@ -1685,7 +1710,12 @@ export class Agent {
     if (timeoutMs === 0 || this.cfg.persistSession === false) return
 
     const pendingInput = this.pendingAcceptedInput
-    if (!pendingInput && this.history.length === 0) return
+    if (
+      !pendingInput
+      && this.history.length === 0
+      && this.pendingUnknownPrepared.length === 0
+      && !this.historyResyncRequired
+    ) return
 
     let timerHandle: ReturnType<typeof setTimeout> | undefined
     const attempt: { prepared?: PreparedOperation } = {}
@@ -1694,7 +1724,10 @@ export class Agent {
     // close started while loadSession/register was still pending).
     const checkpoint: Promise<OperationReceipt | undefined> = pendingInput
       ? pendingInput.promise
-      : this.persistCheckpoint(attempt)
+      : (async () => {
+          await this.syncSessionStateBeforeWrite()
+          return this.persistCheckpoint(attempt)
+        })()
     const completion: Promise<CheckpointCompletion> = checkpoint.then(
       (receipt) => ({
         status: 'committed' as const,

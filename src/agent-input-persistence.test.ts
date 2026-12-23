@@ -1317,3 +1317,194 @@ describe('review round 6 regressions (issue #195)', () => {
     expect(JSON.stringify(persisted)).not.toContain('HOST_MUTATED_PLACEHOLDER')
   })
 })
+
+describe('review round 7 regressions (issue #195)', () => {
+  function capableProvider(requests: NormalizedMessageParam[][]) {
+    return {
+      apiType: 'anthropic-messages' as const,
+      async createMessage(): Promise<CreateMessageResponse> {
+        return {
+          content: [{ type: 'text', text: 'ROUND7_SUMMARY' }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+        }
+      },
+      async *createMessageStream(params: { messages: NormalizedMessageParam[] }): AsyncGenerator<StreamChunk> {
+        requests.push(params.messages)
+        yield { type: 'text', index: 0, delta: 'ok' }
+        yield { type: 'done', index: -1 }
+      },
+    }
+  }
+
+  async function runAfterUnknownEarlyCheckpoint(
+    sessionId: string,
+    failBeforeCommit: boolean,
+    hostRetry: boolean,
+    nextAction: 'query' | 'compact' | 'close',
+  ): Promise<{ store: InMemorySessionStore; requests: NormalizedMessageParam[][]; unknown: CoordinatorUnknownError }> {
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, capableProvider(requests))
+    await drain(agent, 'existing round')
+
+    const originalCommit = store.commit.bind(store)
+    let failCheckpoint = true
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (prepared.kind === 'checkpoint' && failCheckpoint) {
+        failCheckpoint = false
+        if (failBeforeCommit) throw new Error('connection lost before commit')
+        await originalCommit(sid, prepared, opts)
+        throw new Error('ack lost after commit')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+
+    let unknown: unknown
+    try {
+      await drain(agent, 'EARLY_UNKNOWN_X')
+    } catch (error) {
+      unknown = error
+    }
+    expect(unknown).toBeInstanceOf(CoordinatorUnknownError)
+    if (!(unknown instanceof CoordinatorUnknownError)) throw new Error('expected unknown error')
+    store.commit = originalCommit
+
+    const queried = await coordinator.query(sessionId, unknown.prepared.operationId)
+    if (failBeforeCommit) expect(queried).toBeNull()
+    else expect(queried).toMatchObject({ kind: 'checkpoint' })
+    if (hostRetry) {
+      await coordinator.retry(sessionId, unknown.prepared)
+    }
+
+    if (nextAction === 'query') {
+      await drain(agent, '继续')
+    } else if (nextAction === 'compact') {
+      await agent.compact({ protectedQueries: 1 })
+      await drain(agent, '继续 after compact')
+    }
+    await agent.close()
+
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    const xCount = context.filter((message) => textOf(message).includes('EARLY_UNKNOWN_X')).length
+    const expectedX = failBeforeCommit && !hostRetry ? 0 : 1
+    expect(xCount).toBe(expectedX)
+    if (nextAction === 'query' && expectedX === 1) {
+      const lastRequest = JSON.stringify(requests.at(-1))
+      expect(lastRequest.match(/EARLY_UNKNOWN_X/g)).toHaveLength(1)
+    }
+    return { store, requests, unknown }
+  }
+
+  it('continues the same Agent after commit-then-lost-ACK early checkpoint is host-confirmed, for query/compact/close', async () => {
+    await runAfterUnknownEarlyCheckpoint('early-ack-lost-query', false, false, 'query')
+    await runAfterUnknownEarlyCheckpoint('early-ack-lost-compact', false, false, 'compact')
+    await runAfterUnknownEarlyCheckpoint('early-ack-lost-close', false, false, 'close')
+  })
+
+  it('continues the same Agent after pre-commit disconnect when the host retries the original prepared operation', async () => {
+    await runAfterUnknownEarlyCheckpoint('early-retry-query', true, true, 'query')
+    await runAfterUnknownEarlyCheckpoint('early-retry-compact', true, true, 'compact')
+    await runAfterUnknownEarlyCheckpoint('early-retry-close', true, true, 'close')
+  })
+
+  it('preserves rollback without implicitly resending an early unknown input that the host never retries', async () => {
+    await runAfterUnknownEarlyCheckpoint('early-never-retried', true, false, 'query')
+  })
+
+  it('rechecks a revise unknown whose first query returned null after the host later retries it', async () => {
+    for (const nextAction of ['query', 'compact', 'close'] as const) {
+      const sessionId = `revise-null-then-retry-${nextAction}`
+      const store = new InMemorySessionStore()
+      const coordinator = new WriteCoordinator({ store })
+      const requests: NormalizedMessageParam[][] = []
+      const agent = makeAgent(store, coordinator, sessionId)
+      injectProvider(agent, capableProvider(requests))
+      await drain(agent, 'seed round')
+
+      const originalCommit = store.commit.bind(store)
+      let failRevise = true
+      store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+        if (prepared.kind === 'revise' && failRevise) {
+          failRevise = false
+          throw new Error('disconnect before revise commit')
+        }
+        return originalCommit(sid, prepared, opts)
+      }
+      let unknown: unknown
+      try {
+        await drain(agent, [
+          { type: 'text', text: 'REVISE_RETRY_LOOK' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'O'.repeat(5000) } },
+        ] as ContentBlockParam[], { maxRequestBodyBytes: 1024 })
+      } catch (error) {
+        unknown = error
+      }
+      expect(unknown).toBeInstanceOf(CoordinatorUnknownError)
+      if (!(unknown instanceof CoordinatorUnknownError)) throw new Error('expected unknown error')
+      store.commit = originalCommit
+      expect(await coordinator.query(sessionId, unknown.prepared.operationId)).toBeNull()
+      await coordinator.retry(sessionId, unknown.prepared)
+
+      if (nextAction === 'query') {
+        await drain(agent, '继续')
+      } else if (nextAction === 'compact') {
+        await agent.compact({ protectedQueries: 1 })
+      }
+      await agent.close()
+
+      const state = await store.loadSession(sessionId)
+      if (!state) throw new Error('state missing')
+      const context = await store.loadContext(sessionId, state.currentBranchId)
+      expect(context.filter((message) => textOf(message).includes('REVISE_RETRY_LOOK'))).toHaveLength(1)
+      expect(hasImage(context)).toBe(false)
+    }
+  })
+
+  it('resyncs and persists correctly when close() follows unknown revise commit plus one failed loadContext read', async () => {
+    const sessionId = 'unknown-revise-read-fail-close'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, capableProvider([]))
+    await drain(agent, 'seed')
+
+    const originalCommit = store.commit.bind(store)
+    const originalLoadContext = store.loadContext.bind(store)
+    let commitThenDropAck = true
+    let failNextContext = false
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (prepared.kind === 'revise' && commitThenDropAck) {
+        commitThenDropAck = false
+        await originalCommit(sid, prepared, opts)
+        failNextContext = true
+        throw new Error('ack lost after revise commit')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    store.loadContext = async (sid, branchId) => {
+      if (failNextContext) {
+        failNextContext = false
+        throw new Error('immediate read failed')
+      }
+      return originalLoadContext(sid, branchId)
+    }
+
+    await expect(drain(agent, [
+      { type: 'text', text: 'LOOK_BEFORE_CLOSE' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'N'.repeat(5000) } },
+    ] as ContentBlockParam[], { maxRequestBodyBytes: 1024 })).rejects.toThrow(CoordinatorUnknownError)
+    store.loadContext = originalLoadContext
+
+    await agent.close()
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    expect(context.filter((message) => textOf(message).includes('LOOK_BEFORE_CLOSE'))).toHaveLength(1)
+    expect(hasImage(context)).toBe(false)
+  })
+})
