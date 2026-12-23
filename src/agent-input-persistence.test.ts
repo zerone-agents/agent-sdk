@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Agent } from './agent.js'
 import { InMemorySessionStore } from './store/in-memory.js'
+import { importLegacySession } from './store/import.js'
 import { CoordinatorUnknownError, WriteCoordinator } from './store/coordinator.js'
 import { SessionCloseTimeoutError, WriteNotAuthorizedError } from './store/errors.js'
 import type { CommitEntryOpts } from './store/session-store.js'
@@ -1910,5 +1911,61 @@ describe('review round 11 regressions (issue #195)', () => {
     if (!state) throw new Error('state missing')
     const context = await store.loadContext(sessionId, state.currentBranchId)
     expect(context.filter((message) => textOf(message).includes('PERSISTED_Y_TEXT'))).toHaveLength(1)
+  })
+})
+
+describe('review round 12 regressions (issue #195)', () => {
+  it('loads imported rev0 legacy context after a versionless register receipt is confirmed', async () => {
+    const sessionId = 'register-rev0-imported-history'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, textProvider((messages) => requests.push(messages)))
+
+    const originalCommit = store.commit.bind(store)
+    let dropRegisterAck = true
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (dropRegisterAck && prepared.kind === 'register') {
+        dropRegisterAck = false
+        await originalCommit(sid, prepared, opts)
+        throw new Error('register committed but ack lost')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    await expect(drain(agent, 'UNPERSISTED_FIRST_PROMPT')).rejects.toThrow(CoordinatorUnknownError)
+    store.commit = originalCommit
+
+    const report = await importLegacySession({
+      store,
+      legacyReader: async () => ({
+        metadata: {
+          id: sessionId,
+          cwd: '/legacy',
+          model: 'legacy-model',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          messageCount: 2,
+          // No metadata.revision: legacy import defaults to revision 0.
+        },
+        messages: [
+          { id: 'legacy-u1', role: 'user' as const, content: 'IMPORTED_LEGACY_INSTRUCTION' },
+          { id: 'legacy-a1', role: 'assistant' as const, content: 'IMPORTED_LEGACY_REPLY' },
+        ],
+      }),
+    }, sessionId)
+    expect(report.status).toBe('imported')
+
+    await drain(agent, 'Y_AFTER_IMPORT')
+    await drain(agent, 'Z_AFTER_IMPORT')
+
+    expect(requests).toHaveLength(2)
+    for (const request of requests) {
+      const serialized = JSON.stringify(request)
+      expect(serialized.match(/IMPORTED_LEGACY_INSTRUCTION/g)).toHaveLength(1)
+      expect(serialized).toContain('IMPORTED_LEGACY_REPLY')
+    }
+    expect(JSON.stringify(requests[0])).toContain('Y_AFTER_IMPORT')
+    expect(JSON.stringify(requests[1])).toContain('Z_AFTER_IMPORT')
   })
 })

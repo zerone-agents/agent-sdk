@@ -1288,7 +1288,11 @@ export class Agent {
     if (state.revision !== this.v4Revision) {
       throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
     }
-    if (!reloaded && (forceDurableReload || this.historyResyncRequired)) {
+    // Revision equality is verified above. At revision 0, a materialized branch
+    // can still be new to us (e.g. importLegacySession defaults to revision 0 into
+    // a register-only row); reload it safely rather than running on empty history.
+    const hasUnsyncedRev0Branch = state.revision === 0 && state.branches.length > 0
+    if (!reloaded && (forceDurableReload || this.historyResyncRequired || hasUnsyncedRev0Branch)) {
       await this.loadVerifiedDurableContext(state.revision)
     }
   }
