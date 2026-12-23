@@ -1275,7 +1275,9 @@ export class Agent {
       for (const ref of [...this.pendingUnknownWrites]) {
         const receipt = await coordinator.query(this.sid, ref.operationId)
         if (receipt === null) continue
-        await this.loadVerifiedDurableContext(receipt.revision ?? state.revision)
+        // Versionless receipts (e.g. register) prove no transcript revision:
+        // only fall back to our locally confirmed v4Revision, never state.revision.
+        await this.loadVerifiedDurableContext(receipt.revision ?? this.v4Revision)
         this.removeUnknownWriteRef(ref.operationId)
         reloaded = true
         const refreshed = await store.loadSession(this.sid)

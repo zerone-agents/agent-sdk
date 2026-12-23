@@ -1753,3 +1753,99 @@ describe('review round 9 regressions (issue #195)', () => {
     }
   })
 })
+
+describe('review round 10 regressions (issue #195)', () => {
+  it('does not treat a versionless register receipt as proof of another writer revision', async () => {
+    const sessionId = 'shared-session-register-conflict'
+    const store = new InMemorySessionStore()
+    const coordinatorA = new WriteCoordinator({ store })
+    const coordinatorB = new WriteCoordinator({ store })
+    const requestsA: NormalizedMessageParam[][] = []
+    const requestsB: NormalizedMessageParam[][] = []
+    const agentA = makeAgent(store, coordinatorA, sessionId)
+    const agentB = makeAgent(store, coordinatorB, sessionId)
+    injectProvider(agentA, textProvider((messages) => requestsA.push(messages)))
+    injectProvider(agentB, textProvider((messages) => requestsB.push(messages)))
+
+    const originalCommit = store.commit.bind(store)
+    let holdRegisterA = true
+    let deferredRegisterA: (() => Promise<unknown>) | undefined
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (holdRegisterA && prepared.kind === 'register') {
+        holdRegisterA = false
+        deferredRegisterA = () => originalCommit(sid, prepared, opts)
+        throw new Error('register A timed out before commit')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    await expect(drain(agentA, 'A_ABANDONED_INPUT')).rejects.toThrow(CoordinatorUnknownError)
+
+    await drain(agentB, 'B_COMMITTED_INPUT')
+    const stateAfterB = await store.loadSession(sessionId)
+    expect(stateAfterB?.revision).toBe(2)
+
+    store.commit = originalCommit
+    const originalLoadSession = store.loadSession.bind(store)
+    let deliverInsideNextLoad = true
+    store.loadSession = async (sid) => {
+      if (deliverInsideNextLoad && deferredRegisterA) {
+        deliverInsideNextLoad = false
+        await deferredRegisterA()
+      }
+      return originalLoadSession(sid)
+    }
+
+    await expect(drain(agentA, 'A_NEXT_MUST_CONFLICT')).rejects.toThrow(/Session conflict/)
+    store.loadSession = originalLoadSession
+
+    expect(requestsA).toHaveLength(0)
+    const after = await store.loadSession(sessionId)
+    expect(after?.revision).toBe(2)
+    const context = await store.loadContext(sessionId, after!.currentBranchId)
+    expect(context.some((message) => textOf(message).includes('B_COMMITTED_INPUT'))).toBe(true)
+    expect(context.some((message) => textOf(message).includes('A_NEXT_MUST_CONFLICT'))).toBe(false)
+  })
+
+  it('still recovers a delayed register normally when no other writer advanced the session', async () => {
+    const sessionId = 'solo-register-delayed-recovery'
+    const store = new InMemorySessionStore()
+    const coordinator = new WriteCoordinator({ store })
+    const requests: NormalizedMessageParam[][] = []
+    const agent = makeAgent(store, coordinator, sessionId)
+    injectProvider(agent, textProvider((messages) => requests.push(messages)))
+
+    const originalCommit = store.commit.bind(store)
+    let holdRegister = true
+    let deferredRegister: (() => Promise<unknown>) | undefined
+    store.commit = async (sid, prepared, opts?: CommitEntryOpts) => {
+      if (holdRegister && prepared.kind === 'register') {
+        holdRegister = false
+        deferredRegister = () => originalCommit(sid, prepared, opts)
+        throw new Error('register timed out before commit')
+      }
+      return originalCommit(sid, prepared, opts)
+    }
+    await expect(drain(agent, 'LOST_FIRST_INPUT')).rejects.toThrow(CoordinatorUnknownError)
+    store.commit = originalCommit
+
+    const originalLoadSession = store.loadSession.bind(store)
+    let deliverInsideNextLoad = true
+    store.loadSession = async (sid) => {
+      if (deliverInsideNextLoad && deferredRegister) {
+        deliverInsideNextLoad = false
+        await deferredRegister()
+      }
+      return originalLoadSession(sid)
+    }
+
+    await drain(agent, 'FRESH_SOLO_INPUT')
+    expect(requests).toHaveLength(1)
+    const sent = JSON.stringify(requests[0])
+    expect(sent).toContain('FRESH_SOLO_INPUT')
+    expect(sent).not.toContain('LOST_FIRST_INPUT')
+    const state = await store.loadSession(sessionId)
+    if (!state) throw new Error('state missing')
+    const context = await store.loadContext(sessionId, state.currentBranchId)
+    expect(context.filter((message) => textOf(message).includes('FRESH_SOLO_INPUT'))).toHaveLength(1)
+  })
+})
