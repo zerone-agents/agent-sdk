@@ -1,11 +1,13 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Agent } from './agent.js'
 import { InMemorySessionStore } from './store/in-memory.js'
 import { WriteCoordinator } from './store/coordinator.js'
-import type { AgentOptions } from './types.js'
+import { loadSkillsFromFilesystem } from './skills/index.js'
+import { SkillTool } from './tools/skill.js'
+import type { AgentOptions, SkillContext } from './types.js'
 import type { CreateMessageParams, CreateMessageResponse, LLMProvider } from './providers/types.js'
 
 const tempDirs: string[] = []
@@ -189,6 +191,45 @@ describe('AgentOptions.autoDiscoverSkills (issue #200)', () => {
       expect(agent.skillRegistry.has('late-skill')).toBe(false)
       expect(requests).toHaveLength(2)
       expect(requests[1]!.system).not.toContain('late-skill')
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('makes reloadSkills a no-op preserving manual filesystem loads when disabled', async () => {
+    const f = await makeFixture()
+    const onSkillsUpdated = vi.fn()
+    const agent = new Agent({
+      ...baseOptions(f),
+      autoDiscoverSkills: false,
+      onSkillsUpdated,
+    })
+    try {
+      await agent.getMessageHistory()
+      expect(agent.skillRegistry.has('project-skill')).toBe(false)
+
+      const loaded = await loadSkillsFromFilesystem(f.project, ['project'], {}, agent.skillRegistry)
+      expect(loaded.loaded).toBe(1)
+      expect(agent.skillRegistry.has('project-skill')).toBe(true)
+
+      await writeSkill(join(f.project, '.agents', 'skills'), 'late-skill', 'LATE BODY')
+      const result = await agent.reloadSkills()
+
+      expect(result.skills).toContain('project-skill')
+      expect(result.added).toBeUndefined()
+      expect(result.removed).toBeUndefined()
+      expect(agent.skillRegistry.has('project-skill')).toBe(true)
+      expect(agent.skillRegistry.has('late-skill')).toBe(false)
+      expect(onSkillsUpdated).not.toHaveBeenCalled()
+
+      const context = {
+        toolUseId: 'tu_manual',
+        resolvedSkills: [],
+        skillRegistry: agent.skillRegistry,
+      } as unknown as SkillContext
+      const invoked = await SkillTool.call({ skill: 'project-skill' }, context)
+      expect(invoked.is_error).not.toBe(true)
+      expect(String(invoked.content)).toContain('PROJECT SKILL BODY')
     } finally {
       await agent.close()
     }

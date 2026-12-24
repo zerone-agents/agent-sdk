@@ -1681,11 +1681,19 @@ export class Agent {
    * Reload all skills from filesystem and bundled definitions.
    * Returns the updated skills list and any changes.
    *
+   * When `autoDiscoverSkills` is false this is a complete no-op: it does not
+   * clear, scan, mutate, or emit onSkillsUpdated, preserving skills the host
+   * loaded explicitly via loadSkillsFromFilesystem().
+   *
    * NOTE: Not safe against concurrent access — the filesystem overlay is
    * cleared before re-registering. Do not call while the agent is actively
    * processing, as concurrent reads may see an empty registry.
    */
   async reloadSkills(): Promise<{ skills: string[]; added?: string[]; removed?: string[] }> {
+    if (this.cfg.autoDiscoverSkills === false) {
+      return { skills: this.skillRegistry.getUserInvocable().map(s => s.name).sort() }
+    }
+
     const before = this.skillRegistry.getUserInvocable().map(s => s.name).sort()
 
     // Clear filesystem-loaded skills (programmatic skills in defaultRegistry are untouched)
