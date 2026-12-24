@@ -170,7 +170,6 @@ interface StreamingConfig {
 interface SkillConfig {
   settingSources?: import('./types.js').SettingSource[]
   extraUserSkillDirs?: string[]
-  autoDiscoverSkills?: boolean
   subAgents?: Record<string, AgentDefinition>
   onSkillsUpdated?: (event: import('./types.js').SDKSkillsUpdatedMessage) => void
 }
@@ -522,7 +521,6 @@ export class Agent {
     return {
       settingSources: opts.settingSources,
       extraUserSkillDirs: opts.extraUserSkillDirs,
-      autoDiscoverSkills: opts.autoDiscoverSkills,
       subAgents: opts.subAgents,
       onSkillsUpdated: opts.onSkillsUpdated,
     }

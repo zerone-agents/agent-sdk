@@ -1,4 +1,5 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { readdir } from 'fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,8 +11,13 @@ import { SkillTool } from './tools/skill.js'
 import type { AgentOptions, SkillContext } from './types.js'
 import type { CreateMessageParams, CreateMessageResponse, LLMProvider } from './providers/types.js'
 
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>()
+  const wrappedReaddir = (...args: Parameters<typeof actual.readdir>) => actual.readdir(...args)
+  return { ...actual, readdir: vi.fn(wrappedReaddir) }
+})
+
 const tempDirs: string[] = []
-const originalHome = process.env.HOME
 
 async function tempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
@@ -45,7 +51,8 @@ async function makeFixture(): Promise<Fixture> {
   const home = join(root, 'home')
   const project = join(root, 'project')
   const extraUser = join(root, 'extra-user')
-  process.env.HOME = home
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
   await writeSkill(join(home, '.agents', 'skills'), 'user-skill', 'USER SKILL BODY')
   await writeSkill(extraUser, 'extra-skill', 'EXTRA SKILL BODY')
   await writeSkill(join(project, '.agents', 'skills'), 'project-skill', 'PROJECT SKILL BODY')
@@ -112,7 +119,7 @@ async function seedSession(store: InMemorySessionStore): Promise<void> {
 }
 
 afterEach(async () => {
-  process.env.HOME = originalHome
+  vi.unstubAllEnvs()
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
@@ -130,6 +137,35 @@ describe('AgentOptions.autoDiscoverSkills (issue #200)', () => {
       expect(agent.skillRegistry.has('project-skill')).toBe(true)
     } finally {
       await agent.close()
+    }
+  })
+
+  it('never calls readdir on configured skill roots when disabled', async () => {
+    const f = await makeFixture()
+    const roots = [join(f.home, '.agents', 'skills'), f.extraUser, join(f.project, '.agents', 'skills')]
+    const readdirMock = vi.mocked(readdir)
+    readdirMock.mockClear()
+    try {
+      const enabled = new Agent(baseOptions(f))
+      try {
+        await enabled.getMessageHistory()
+      } finally {
+        await enabled.close()
+      }
+      const rootReads = () => readdirMock.mock.calls.filter(([p]) => roots.includes(String(p))).map(([p]) => String(p))
+      expect(rootReads().length).toBeGreaterThan(0)
+
+      readdirMock.mockClear()
+      const disabled = new Agent({ ...baseOptions(f), autoDiscoverSkills: false })
+      try {
+        await disabled.getMessageHistory()
+        await disabled.reloadSkills()
+      } finally {
+        await disabled.close()
+      }
+      expect(rootReads()).toEqual([])
+    } finally {
+      readdirMock.mockClear()
     }
   })
 

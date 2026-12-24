@@ -441,7 +441,7 @@ describe('explicit skills registry consistency (#151)', () => {
       { skillRegistry: new SkillRegistry() },
     )
     const ctx = { toolUseId: 'tu_t7', resolvedSkills: r.skills, skillRegistry: r.skillRegistry } as any
-    const invoked: any = await SkillTool.call({ skill: 'a-alias' }, ctx)
+    const invoked = await SkillTool.call({ skill: 'a-alias' }, ctx)
     expect(invoked.is_error).not.toBe(true)
     expect(invoked.content).toContain('A BODY')
 
