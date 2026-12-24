@@ -1,0 +1,196 @@
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Agent } from './agent.js'
+import { InMemorySessionStore } from './store/in-memory.js'
+import { WriteCoordinator } from './store/coordinator.js'
+import type { AgentOptions } from './types.js'
+import type { CreateMessageParams, CreateMessageResponse, LLMProvider } from './providers/types.js'
+
+const tempDirs: string[] = []
+const originalHome = process.env.HOME
+
+async function tempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+async function writeSkill(skillsRoot: string, name: string, body: string): Promise<void> {
+  const dir = join(skillsRoot, name)
+  await mkdir(dir, { recursive: true })
+  await writeFile(
+    join(dir, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: ${name} fixture\n---\n${body}\n`,
+    'utf8',
+  )
+}
+
+async function writeText(path: string, content: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, content, 'utf8')
+}
+
+interface Fixture {
+  home: string
+  project: string
+  extraUser: string
+}
+
+async function makeFixture(): Promise<Fixture> {
+  const root = await tempDir('agent-200-')
+  const home = join(root, 'home')
+  const project = join(root, 'project')
+  const extraUser = join(root, 'extra-user')
+  process.env.HOME = home
+  await writeSkill(join(home, '.agents', 'skills'), 'user-skill', 'USER SKILL BODY')
+  await writeSkill(extraUser, 'extra-skill', 'EXTRA SKILL BODY')
+  await writeSkill(join(project, '.agents', 'skills'), 'project-skill', 'PROJECT SKILL BODY')
+  await writeText(join(home, '.agents', 'AGENTS.md'), 'USER AGENTS MARKER')
+  await writeText(join(project, 'AGENTS.md'), 'PROJECT AGENTS MARKER')
+  return { home, project, extraUser }
+}
+
+function baseOptions(f: Fixture): AgentOptions {
+  return {
+    model: 'test-model',
+    apiKey: 'test-key',
+    cwd: f.project,
+    settingSources: ['user', 'project'],
+    extraUserSkillDirs: [f.extraUser],
+    enableFileRevert: false,
+    mcpServers: {},
+  }
+}
+
+interface CapturedRequest {
+  system: string
+  messages: unknown
+}
+
+function captureProvider(requests: CapturedRequest[]): LLMProvider {
+  return {
+    apiType: 'openai-completions',
+    async createMessage(params: CreateMessageParams): Promise<CreateMessageResponse> {
+      requests.push({ system: params.system, messages: params.messages })
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        stopReason: 'end_turn',
+        usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+      }
+    },
+  }
+}
+
+function setProvider(agent: Agent, provider: LLMProvider): void {
+  ;(agent as unknown as { provider: LLMProvider }).provider = provider
+}
+
+async function drain(agent: Agent, prompt = 'hello'): Promise<void> {
+  for await (const _event of agent.query(prompt)) { /* drain */ }
+}
+
+async function seedSession(store: InMemorySessionStore): Promise<void> {
+  const coordinator = new WriteCoordinator({ store })
+  await coordinator.execute('old', {
+    kind: 'checkpoint',
+    expectedRevision: null,
+    changeSet: {
+      kind: 'checkpoint',
+      branchId: 'b1',
+      metadataPatch: {},
+      newRecords: [{
+        recordId: 'r1',
+        actor: { kind: 'main' },
+        message: { id: 'm1', role: 'user', content: 'hello' },
+      }],
+    },
+  })
+}
+
+afterEach(async () => {
+  process.env.HOME = originalHome
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+})
+
+describe('AgentOptions.autoDiscoverSkills (issue #200)', () => {
+  it.each([undefined, true])('scans configured roots when autoDiscoverSkills is %s', async (flag) => {
+    const f = await makeFixture()
+    const agent = new Agent({
+      ...baseOptions(f),
+      ...(flag === undefined ? {} : { autoDiscoverSkills: flag }),
+    })
+    try {
+      await agent.getMessageHistory()
+      expect(agent.skillRegistry.has('user-skill')).toBe(true)
+      expect(agent.skillRegistry.has('extra-skill')).toBe(true)
+      expect(agent.skillRegistry.has('project-skill')).toBe(true)
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('skips all automatic skill roots on fresh setup but still loads AGENTS.md', async () => {
+    const f = await makeFixture()
+    const requests: CapturedRequest[] = []
+    const agent = new Agent({ ...baseOptions(f), autoDiscoverSkills: false })
+    setProvider(agent, captureProvider(requests))
+    try {
+      await agent.getMessageHistory()
+      expect(agent.skillRegistry.has('user-skill')).toBe(false)
+      expect(agent.skillRegistry.has('extra-skill')).toBe(false)
+      expect(agent.skillRegistry.has('project-skill')).toBe(false)
+
+      await drain(agent)
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.system).toContain('USER AGENTS MARKER')
+      expect(requests[0]!.system).toContain('PROJECT AGENTS MARKER')
+      expect(requests[0]!.system).not.toContain('project-skill')
+      expect(requests[0]!.system).not.toContain('user-skill')
+      expect(requests[0]!.system).not.toContain('extra-skill')
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('skips automatic skill roots on resume', async () => {
+    const f = await makeFixture()
+    const store = new InMemorySessionStore()
+    await seedSession(store)
+    const agent = new Agent({
+      ...baseOptions(f),
+      autoDiscoverSkills: false,
+      store,
+      resume: 'old',
+    })
+    try {
+      expect(await agent.getMessageHistory()).toEqual([
+        expect.objectContaining({ role: 'user', content: 'hello' }),
+      ])
+      expect(agent.skillRegistry.has('user-skill')).toBe(false)
+      expect(agent.skillRegistry.has('extra-skill')).toBe(false)
+      expect(agent.skillRegistry.has('project-skill')).toBe(false)
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('does not scan during subsequent queries when disabled', async () => {
+    const f = await makeFixture()
+    const requests: CapturedRequest[] = []
+    const agent = new Agent({ ...baseOptions(f), autoDiscoverSkills: false })
+    setProvider(agent, captureProvider(requests))
+    try {
+      await agent.getMessageHistory()
+      await writeSkill(join(f.project, '.agents', 'skills'), 'late-skill', 'LATE BODY')
+      await drain(agent, 'one')
+      await drain(agent, 'two')
+      expect(agent.skillRegistry.has('late-skill')).toBe(false)
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.system).not.toContain('late-skill')
+    } finally {
+      await agent.close()
+    }
+  })
+})
