@@ -940,7 +940,7 @@ export interface AgentOptions {
   promptSuggestions?: boolean
 
   // ===========================================================================
-  // === SkillConfig === (5 fields)
+  // === SkillConfig === (6 fields)
   // Skill discovery: setting sources, extra skill directories, and sub-agents.
   // ===========================================================================
 
@@ -948,6 +948,13 @@ export interface AgentOptions {
   settingSources?: SettingSource[]
   /** Additional user-level skill directories to scan (after default ~/.agents/skills/). */
   extraUserSkillDirs?: string[]
+  /**
+   * Automatically scan configured skill directories during setup and reloadSkills.
+   * Constructor-only. Default: true. When false, settingSources still controls
+   * AGENTS.md loading, while automatic skill discovery is skipped and
+   * reloadSkills() is a no-op that preserves manually loaded skills.
+   */
+  autoDiscoverSkills?: boolean
   /** Subagent definitions available to Task/MultiTask. */
   subAgents?: Record<string, AgentDefinition>
   /** Callback emitted when the available skills list changes (e.g. after reloadSkills). */

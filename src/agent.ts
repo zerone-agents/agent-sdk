@@ -74,7 +74,7 @@ import { DefaultToolServices } from './tools/default-services.js'
  * sink is a separate, construction-only concept (`AgentOptions.logger`);
  * a query-level logger never re-binds it.
  */
-export type QueryOverrides = Partial<AgentOptions> & {
+export type QueryOverrides = Partial<Omit<AgentOptions, 'autoDiscoverSkills'>> & {
   allowedTools?: string[]
   disallowedTools?: string[]
   availableSkills?: string[]
@@ -735,8 +735,8 @@ export class Agent {
       }
     }
 
-    // Load filesystem skills if settingSources is configured
-    if (this.cfg.settingSources && this.cfg.settingSources.length > 0) {
+    // Load filesystem skills if automatic discovery is enabled and settingSources is configured
+    if (this.cfg.autoDiscoverSkills !== false && this.cfg.settingSources && this.cfg.settingSources.length > 0) {
       try {
         const cwd = this.cfg.cwd ?? process.cwd()
         await loadSkillsFromFilesystem(cwd, this.cfg.settingSources, {
@@ -1679,11 +1679,19 @@ export class Agent {
    * Reload all skills from filesystem and bundled definitions.
    * Returns the updated skills list and any changes.
    *
+   * When `autoDiscoverSkills` is false this is a complete no-op: it does not
+   * clear, scan, mutate, or emit onSkillsUpdated, preserving skills the host
+   * loaded explicitly via loadSkillsFromFilesystem().
+   *
    * NOTE: Not safe against concurrent access — the filesystem overlay is
    * cleared before re-registering. Do not call while the agent is actively
    * processing, as concurrent reads may see an empty registry.
    */
   async reloadSkills(): Promise<{ skills: string[]; added?: string[]; removed?: string[] }> {
+    if (this.cfg.autoDiscoverSkills === false) {
+      return { skills: this.skillRegistry.getUserInvocable().map(s => s.name).sort() }
+    }
+
     const before = this.skillRegistry.getUserInvocable().map(s => s.name).sort()
 
     // Clear filesystem-loaded skills (programmatic skills in defaultRegistry are untouched)

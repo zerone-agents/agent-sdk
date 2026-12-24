@@ -216,7 +216,20 @@ const agent = createAgent({
   settingSources: ["user", "project"],
   extraUserSkillDirs: ["/opt/shared-skills"],         // tagged source='user'
 });
+
+// Host owns discovery: keep AGENTS.md loading, skip skill directory scans
+const agent = createAgent({
+  cwd: "/path/to/project",
+  settingSources: ["user", "project"],
+  autoDiscoverSkills: false,
+  agent: {
+    ...definition,
+    capabilities: { ...definition.capabilities, skills: selectedSkills },
+  },
+});
 ```
+
+> **Host-owned skill discovery:** Set `autoDiscoverSkills: false` when your host already loads and resolves skills. The SDK will not scan `~/.agents/skills/`, `extraUserSkillDirs`, or `<cwd>/.agents/skills/`, but `AGENTS.md` still follows `settingSources`. `reloadSkills()` becomes a no-op and preserves skills you loaded manually with `loadSkillsFromFilesystem()`.
 
 **Setting source priority:**
 

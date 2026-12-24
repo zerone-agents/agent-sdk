@@ -185,6 +185,7 @@ integrations to `compactSessionStream()` or `compactSession()`.
 | `sandbox`            | `SandboxSettings`                       | —                      | Filesystem/network sandbox                                           |
 | `settingSources`     | `SettingSource[]`                       | —                      | Load skills from `~/.agents/skills/` (`user`) and/or `${cwd}/.agents/skills/` (`project`) |
 | `extraUserSkillDirs`     | `string[]`                          | —                      | Additional user-level skill directories (tagged `source='user'`)    |
+| `autoDiscoverSkills` | `boolean`                               | `true`                 | Constructor-only; when `false`, skip automatic scans of `settingSources` skill roots during setup/resume and make `reloadSkills()` a no-op. `AGENTS.md` still loads via `settingSources`; manual `loadSkillsFromFilesystem()` and explicit/programmatic skills remain available |
 | `env`                | `Record<string, string>`                | —                      | Environment variables                                                |
 | `toolEnv`            | `Record<string, string \| undefined>`   | —                      | Environment variables passed to Bash/Grep subprocesses (default: merged with process.env) |
 | `toolEnvInherit`     | `boolean`                               | `true`                 | When false, completely replaces process.env (use with toolEnv for fully isolated subprocess environment) |
