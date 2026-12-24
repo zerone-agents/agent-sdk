@@ -2,10 +2,10 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Agent } from './agent.js'
+import { Agent, type QueryOverrides } from './agent.js'
 import { InMemorySessionStore } from './store/in-memory.js'
 import { WriteCoordinator } from './store/coordinator.js'
-import { loadSkillsFromFilesystem } from './skills/index.js'
+import { loadSkillsFromFilesystem, registerSkill, unregisterSkill } from './skills/index.js'
 import { SkillTool } from './tools/skill.js'
 import type { AgentOptions, SkillContext } from './types.js'
 import type { CreateMessageParams, CreateMessageResponse, LLMProvider } from './providers/types.js'
@@ -233,5 +233,94 @@ describe('AgentOptions.autoDiscoverSkills (issue #200)', () => {
     } finally {
       await agent.close()
     }
+  })
+
+  it('keeps programmatic skills visible and explicit root skills consistent with prompt and execution', async () => {
+    const f = await makeFixture()
+    const programmaticName = 'issue-200-programmatic'
+    registerSkill({
+      name: programmaticName,
+      description: 'programmatic fixture',
+      getPrompt: async () => [{ type: 'text', text: 'PROGRAMMATIC BODY' }],
+    })
+    const selectedSkill = {
+      name: 'selected-skill',
+      description: 'selected fixture',
+      aliases: ['sel'],
+      getPrompt: async () => [{ type: 'text' as const, text: 'SELECTED BODY' }],
+    }
+    const requests: CapturedRequest[] = []
+    const agent = new Agent({
+      ...baseOptions(f),
+      autoDiscoverSkills: false,
+      agent: {
+        description: 'Main',
+        prompt: '',
+        capabilities: { skills: [selectedSkill] },
+      },
+    })
+    setProvider(agent, {
+      apiType: 'openai-completions',
+      async createMessage(params: CreateMessageParams): Promise<CreateMessageResponse> {
+        requests.push({ system: params.system, messages: params.messages })
+        if (requests.length === 1) {
+          return {
+            content: [{ type: 'tool_use', id: 'tu_skill', name: 'Skill', input: { skill: 'sel' } }],
+            stopReason: 'tool_use',
+            usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+          }
+        }
+        return {
+          content: [{ type: 'text', text: 'done' }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1, totalInputTokens: 1 },
+        }
+      },
+    })
+    try {
+      await agent.getMessageHistory()
+      expect(agent.skillRegistry.has(programmaticName)).toBe(true)
+
+      await drain(agent, 'use selected skill')
+      expect(requests).toHaveLength(2)
+      expect(requests[0]!.system).toContain('<name>selected-skill</name>')
+      expect(requests[0]!.system).not.toContain('project-skill')
+      expect(JSON.stringify(requests[1]!.messages)).toContain('SELECTED BODY')
+      expect(JSON.stringify(requests[1]!.messages)).not.toContain('PROJECT SKILL BODY')
+    } finally {
+      unregisterSkill(programmaticName)
+      await agent.close()
+    }
+  })
+
+  it('keeps explicit empty skills empty while automatic discovery is disabled', async () => {
+    const f = await makeFixture()
+    const requests: CapturedRequest[] = []
+    const agent = new Agent({
+      ...baseOptions(f),
+      autoDiscoverSkills: false,
+      agent: {
+        description: 'Main',
+        prompt: '',
+        capabilities: { skills: [] },
+      },
+    })
+    setProvider(agent, captureProvider(requests))
+    try {
+      await agent.getMessageHistory()
+      await drain(agent)
+      expect(requests[0]!.system).not.toContain('<available_skills>')
+      expect(requests[0]!.system).not.toContain('project-skill')
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('rejects autoDiscoverSkills in QueryOverrides at the type level', () => {
+    const invalidOverrides: QueryOverrides = {
+      // @ts-expect-error autoDiscoverSkills is constructor-only
+      autoDiscoverSkills: false,
+    }
+    expect(invalidOverrides).toEqual({ autoDiscoverSkills: false })
   })
 })

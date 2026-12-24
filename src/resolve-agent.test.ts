@@ -426,4 +426,32 @@ describe('explicit skills registry consistency (#151)', () => {
     expect(result.content).toContain('Unknown skill "nope"')
     expect(result.content).toContain('skill-a')    // the real registry contents, not "none"
   })
+
+  it('T7: explicit alias resolves through the execution registry while Skill tool filtering stays authoritative', async () => {
+    const { SkillTool } = await import('./tools/skill.js')
+    const aliased = {
+      ...SKILL_A,
+      aliases: ['a-alias'],
+      getPrompt: async () => [{ type: 'text' as const, text: 'A BODY' }],
+    }
+    const r = resolveAgent(
+      makeRuntime(),
+      { skills: [aliased], allowedTools: ['Read', 'Skill'] },
+      DEF,
+      { skillRegistry: new SkillRegistry() },
+    )
+    const ctx = { toolUseId: 'tu_t7', resolvedSkills: r.skills, skillRegistry: r.skillRegistry } as any
+    const invoked: any = await SkillTool.call({ skill: 'a-alias' }, ctx)
+    expect(invoked.is_error).not.toBe(true)
+    expect(invoked.content).toContain('A BODY')
+
+    const filtered = resolveAgent(
+      makeRuntime(),
+      { skills: [aliased], allowedTools: ['Read'] },
+      DEF,
+      { skillRegistry: new SkillRegistry() },
+    )
+    expect(filtered.skills).toEqual([])
+    expect(filtered.tools.some((t) => t.name === 'Skill')).toBe(false)
+  })
 })
