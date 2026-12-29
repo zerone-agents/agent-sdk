@@ -339,8 +339,41 @@ export class QueryEngine {
     // Emit the user message id so callers (e.g. host applications) can target it for revert.
     yield { type: 'user', uuid: userMessageId, timestamp: userTimestamp } as SDKMessage
 
+    yield* this.runAgentLoop({ expireTodos: true })
+  }
+
+  /**
+   * Continue the current query without appending a synthetic user message,
+   * running UserPromptSubmit hooks, taking a new user-input snapshot, or
+   * expiring completed todos.
+   *
+   * Any optional `reminder` is appended ephemerally to the system prompt for
+   * this continuation's provider requests and never persisted to history.
+   */
+  async *continueQuery(
+    options?: { reminder?: string },
+  ): AsyncGenerator<SDKMessage> {
+    this.autoCompactSkipped = false
+
+    // Hook: SessionStart
+    await this.executeHooks('SessionStart')
+
+    yield* this.runAgentLoop({
+      expireTodos: false,
+      continuationReminder: options?.reminder,
+    })
+  }
+
+  private async *runAgentLoop(options?: {
+    expireTodos?: boolean
+    continuationReminder?: string
+  }): AsyncGenerator<SDKMessage> {
     // Build static prompt parts once per query; the date block is re-rendered per turn.
     const promptParts = await buildSystemPromptParts(this.config)
+    const reminder = options?.continuationReminder?.trim()
+    if (reminder) {
+      promptParts.afterDate += `\n\n${reminder}`
+    }
     let systemPrompt = renderSystemPrompt(promptParts)
 
     // Seed the FindTool registry's deferredTools (resolved may change between
@@ -373,10 +406,11 @@ export class QueryEngine {
     const MAX_OUTPUT_RECOVERY = 3
 
     // Expire an all-terminal TodoList left over from a PREVIOUS query. This runs
-    // once at the start of each new user query, NOT inside the per-turn loop, so
-    // a list the model marks completed mid-query survives for in-query visibility
-    // and is only cleared when the NEXT query begins. See issue #32.
-    if (this.store && this.config.sessionId) {
+    // once at the start of each new user query, NOT inside the per-turn loop or
+    // during internal continuation, so a list the model marks completed survives
+    // for in-query visibility and is only cleared when the NEXT user query begins.
+    // See issue #32 and #203.
+    if (options?.expireTodos !== false && this.store && this.config.sessionId) {
       let todos: TodoInfo[] | null = null
       try {
         todos = await this.store.loadTodos(this.config.sessionId)

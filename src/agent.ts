@@ -766,7 +766,24 @@ export class Agent {
     // public boundary owns its input integrity. Strings are immutable and
     // skip the copy.
     const input = typeof prompt === 'string' ? prompt : structuredClone(prompt)
+    yield* this.runQuery({ kind: 'user', input }, overrides)
+  }
 
+  /**
+   * Continue the existing conversation query without appending a fake user
+   * message to engine history, `messageLog`, or persisted checkpoints, and
+   * without emitting a `{ type: 'user' }` input receipt event.
+   */
+  async *continueQuery(
+    options?: { reminder?: string; overrides?: QueryOverrides },
+  ): AsyncGenerator<SDKMessage, void> {
+    yield* this.runQuery({ kind: 'continue', reminder: options?.reminder }, options?.overrides)
+  }
+
+  private async *runQuery(
+    mode: { kind: 'user'; input: AgentInput } | { kind: 'continue'; reminder?: string },
+    overrides?: QueryOverrides,
+  ): AsyncGenerator<SDKMessage, void> {
     await this.setupDone
 
     const opts = { ...this.cfg, ...omitUndefined(overrides) }
@@ -890,14 +907,17 @@ export class Agent {
     let skipFinalPersistence = false
     let inFlightError: unknown
     try {
-      for await (const event of engine.submitMessage(input)) {
+      const eventStream = mode.kind === 'user'
+        ? engine.submitMessage(mode.input)
+        : engine.continueQuery({ reminder: mode.reminder })
+      for await (const event of eventStream) {
         // messageLog is a PROJECTION of engine events (issue #54): entries
         // reuse the engine history message's uuid and timestamp. A prompt
         // blocked by UserPromptSubmit hooks never gets a 'user' event, so
         // it enters neither history nor messageLog. Tool results, recovery
         // prompts, and subagent traffic never arrive as user/assistant
         // events here (executeTools only yields tool_result events).
-        if (event.type === 'user') {
+        if (mode.kind === 'user' && event.type === 'user') {
           // #158: the first 'user' event means UserPromptSubmit hooks passed
           // and the engine is live — self-register before any mid-query child
           // write. Blocked or immediately-aborted queries never reach this
@@ -942,7 +962,7 @@ export class Agent {
           }
           this.messageLog.push({
             type: 'user',
-            message: { role: 'user', content: input },
+            message: { role: 'user', content: mode.input },
             uuid: event.uuid,
             timestamp: event.timestamp,
           })
