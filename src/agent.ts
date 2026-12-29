@@ -1340,7 +1340,6 @@ export class Agent {
     const assertStateMatches = async (): Promise<void> => {
       const state = await this.v4store!.loadSession(this.sid)
       if (!state) {
-        if (!this.v4Registered && this.v4Revision === 0) return
         throw new SessionNotFoundError(this.sid)
       }
       if (state.revision !== this.v4Revision) {
@@ -1352,7 +1351,7 @@ export class Agent {
       ) {
         throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
       }
-      if (state.revision === 0 && state.branches.length > 0 && this.history.length === 0) {
+      if (this.history.length === 0) {
         throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
       }
       if (

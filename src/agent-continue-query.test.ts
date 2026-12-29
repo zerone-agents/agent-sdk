@@ -6,7 +6,7 @@ import { Agent } from './agent.js'
 import { InMemorySessionStore } from './store/in-memory.js'
 import { FileSessionStore } from './store/file-store.js'
 import { WriteCoordinator } from './store/coordinator.js'
-import { SessionConflictError, WriteNotAuthorizedError } from './store/errors.js'
+import { SessionConflictError, SessionNotFoundError, WriteNotAuthorizedError } from './store/errors.js'
 import type { CreateMessageParams, CreateMessageResponse, LLMProvider, StreamChunk } from './providers/types.js'
 import type { SDKMessage } from './types.js'
 
@@ -472,5 +472,41 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
     expect(ctrlB.signal.aborted).toBe(false)
     expect(calls).toBe(2)
     expect(eventsB.find((e) => e.type === 'result')).toMatchObject({ type: 'result', subtype: 'success' })
+  })
+
+  it('rejects continueQuery on persistent store for missing/deleted sessionId with zero provider calls', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-203-missing-'))
+    try {
+      const store = new FileSessionStore({ dir })
+      const coordinator = new WriteCoordinator({ store })
+      const providerCall = vi.fn(async (): Promise<CreateMessageResponse> => ({
+        content: [{ type: 'text', text: 'should never run' }],
+        stopReason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 5, totalInputTokens: 10 },
+      }))
+      const agent = new Agent({
+        model: 'test-model',
+        apiKey: 'unused-test-key',
+        store,
+        coordinator,
+        sessionId: 'missing-or-deleted-id',
+        cwd: dir,
+        settingSources: [],
+        mcpServers: {},
+      })
+      ;(agent as unknown as { provider: LLMProvider }).provider = makeMockProvider(providerCall)
+
+      const events: SDKMessage[] = []
+      await expect(async () => {
+        for await (const ev of agent.continueQuery({ reminder: 'should reject' })) {
+          events.push(ev)
+        }
+      }).rejects.toBeInstanceOf(SessionNotFoundError)
+
+      expect(providerCall).not.toHaveBeenCalled()
+      expect(events).toHaveLength(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
