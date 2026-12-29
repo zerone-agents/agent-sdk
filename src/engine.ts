@@ -339,7 +339,7 @@ export class QueryEngine {
     // Emit the user message id so callers (e.g. host applications) can target it for revert.
     yield { type: 'user', uuid: userMessageId, timestamp: userTimestamp } as SDKMessage
 
-    yield* this.runAgentLoop({ expireTodos: true })
+    yield* this.runAgentLoop({ expireTodos: true, isContinuation: false })
   }
 
   /**
@@ -361,12 +361,14 @@ export class QueryEngine {
     yield* this.runAgentLoop({
       expireTodos: false,
       continuationReminder: options?.reminder,
+      isContinuation: true,
     })
   }
 
   private async *runAgentLoop(options?: {
     expireTodos?: boolean
     continuationReminder?: string
+    isContinuation?: boolean
   }): AsyncGenerator<SDKMessage> {
     // Build static prompt parts once per query; the date block is re-rendered per turn.
     const promptParts = await buildSystemPromptParts(this.config)
@@ -428,6 +430,7 @@ export class QueryEngine {
     }
 
     let aborted = false
+    let pendingEphemeralContinuation: string | null = null
     while (turnsRemaining > 0) {
       if (this.config.abortSignal?.aborted) {
         aborted = true
@@ -534,6 +537,14 @@ export class QueryEngine {
           // load failure: skip injection this turn (never fabricates or clears)
           this.todoErr(err, 'load')
         }
+      }
+
+      if (pendingEphemeralContinuation) {
+        apiMessages = [
+          ...apiMessages,
+          { role: 'user', content: pendingEphemeralContinuation } as NormalizedMessageParam,
+        ]
+        pendingEphemeralContinuation = null
       }
 
       // Build per-turn tools: eager + activated deferred schemas.
@@ -780,12 +791,18 @@ export class QueryEngine {
             message: `Output truncated (max_tokens). Text response was cut off.`,
           } as any
           maxOutputRecoveryAttempts++
-          this.messages.push({
-            role: 'user',
-            id: crypto.randomUUID(),
-            timestamp: new Date().toISOString(),
-            content: 'Please continue from where you left off.',
-          })
+          if (options?.isContinuation) {
+            // Keep max_tokens text recovery ephemeral during continueQuery so
+            // durable history and messageLog never gain a fake user query (#203).
+            pendingEphemeralContinuation = 'Please continue from where you left off.'
+          } else {
+            this.messages.push({
+              role: 'user',
+              id: crypto.randomUUID(),
+              timestamp: new Date().toISOString(),
+              content: 'Please continue from where you left off.',
+            })
+          }
           continue
         }
       }

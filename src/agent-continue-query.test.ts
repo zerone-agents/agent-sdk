@@ -1,8 +1,13 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { Agent } from './agent.js'
 import { InMemorySessionStore } from './store/in-memory.js'
+import { FileSessionStore } from './store/file-store.js'
 import { WriteCoordinator } from './store/coordinator.js'
-import type { CreateMessageParams, LLMProvider, StreamChunk } from './providers/types.js'
+import { SessionConflictError, WriteNotAuthorizedError } from './store/errors.js'
+import type { CreateMessageParams, CreateMessageResponse, LLMProvider, StreamChunk } from './providers/types.js'
 import type { SDKMessage } from './types.js'
 
 function textStream(text: string): AsyncGenerator<StreamChunk> {
@@ -17,56 +22,63 @@ function textStream(text: string): AsyncGenerator<StreamChunk> {
   })()
 }
 
+function makeMockProvider(
+  onCreateMessage: (params: CreateMessageParams) => Promise<CreateMessageResponse>,
+  onCreateStream?: (params: CreateMessageParams) => AsyncGenerator<StreamChunk>,
+): LLMProvider {
+  return {
+    apiType: 'anthropic-messages',
+    createMessage: onCreateMessage,
+    createMessageStream: onCreateStream ?? ((params) => textStream(String(params.model))),
+  }
+}
+
+async function seedSession(store: InMemorySessionStore, sessionId: string) {
+  const coordinator = new WriteCoordinator({ store })
+  await coordinator.execute(sessionId, {
+    kind: 'checkpoint',
+    expectedRevision: null,
+    changeSet: {
+      kind: 'checkpoint',
+      branchId: 'b1',
+      metadataPatch: {},
+      newRecords: [
+        {
+          recordId: 'r1',
+          actor: { kind: 'main' },
+          message: { id: 'u1', role: 'user', content: 'original task' },
+        },
+        {
+          recordId: 'r2',
+          actor: { kind: 'main' },
+          message: {
+            id: 'a1',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'partial progress' }],
+          },
+        },
+      ],
+    },
+  })
+  return coordinator
+}
+
 describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
   it('continues existing history without appending a fake user message, emitting a user event, or persisting the reminder', async () => {
     const store = new InMemorySessionStore()
-    const coordinator = new WriteCoordinator({ store })
-    await coordinator.execute('sess-203', {
-      kind: 'checkpoint',
-      expectedRevision: null,
-      changeSet: {
-        kind: 'checkpoint',
-        branchId: 'b1',
-        metadataPatch: {},
-        newRecords: [
-          {
-            recordId: 'r1',
-            actor: { kind: 'main' },
-            message: { id: 'u1', role: 'user', content: 'original task' },
-          },
-          {
-            recordId: 'r2',
-            actor: { kind: 'main' },
-            message: {
-              id: 'a1',
-              role: 'assistant',
-              content: [{ type: 'text', text: 'partial progress' }],
-            },
-          },
-        ],
-      },
-    })
+    const coordinator = await seedSession(store, 'sess-203')
 
     const capturedParams: CreateMessageParams[] = []
-    const mockProvider: LLMProvider = {
-      name: 'mock',
-      async createMessage(params: CreateMessageParams) {
-        capturedParams.push(params)
-        return {
-          id: 'msg-resumed',
-          model: params.model,
-          content: [{ type: 'text', text: 'resumed answer' }],
-          stopReason: 'end_turn',
-          usage: { input_tokens: 10, output_tokens: 5 },
-        }
-      },
-      createMessageStream(params: CreateMessageParams) {
-        capturedParams.push(params)
-        return textStream('resumed answer')
-      },
-    }
+    const mockProvider = makeMockProvider(async (params) => {
+      capturedParams.push(params)
+      return {
+        content: [{ type: 'text', text: 'resumed answer' }],
+        stopReason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 5, totalInputTokens: 10 },
+      }
+    })
 
-    const userPromptSubmitHook = vi.fn(() => ({}))
+    const userPromptSubmitHook = vi.fn(async () => ({}))
     const agent = new Agent({
       model: 'test-model',
       apiKey: 'unused-test-key',
@@ -79,12 +91,12 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
         UserPromptSubmit: [{ hooks: [userPromptSubmitHook] }],
       },
     })
-    ;(agent as any).provider = mockProvider
+    ;(agent as unknown as { provider: LLMProvider }).provider = mockProvider
 
     // Seed an all-terminal todo list — continueQuery must NOT expire it.
     await coordinator.execute('sess-203', {
       kind: 'save-todos',
-      todos: [{ id: 't1', content: 'done step', status: 'completed', priority: 'medium' }],
+      todos: [{ content: 'done step', status: 'completed', priority: 'medium' }],
     })
 
     const reminder = 'INTERNAL_RESUME_REMINDER: continue interrupted task'
@@ -100,8 +112,6 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
     expect(userPromptSubmitHook).not.toHaveBeenCalled()
 
     // 2. Reminder reached provider system prompt, NOT user messages.
-    // Note: engine ephemerally appends a todo `<system-reminder>` to apiMessages
-    // when todos exist; verify our continuation reminder itself is never in messages.
     expect(capturedParams).toHaveLength(1)
     expect(capturedParams[0].system).toContain(reminder)
     expect(JSON.stringify(capturedParams[0].messages)).not.toContain(reminder)
@@ -109,13 +119,11 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
 
     // 3. Durable store and agent history keep exactly 1 user message and no reminder.
     const history = await agent.getMessageHistory()
-    const historyUserMessages = history.filter((m) => m.role === 'user')
-    expect(historyUserMessages).toHaveLength(1)
+    expect(history.filter((m) => m.role === 'user')).toHaveLength(1)
     expect(JSON.stringify(history)).not.toContain(reminder)
 
     const loadedHistory = await store.loadHistory('sess-203', 'b1')
-    const storedUsers = loadedHistory.records.filter((r) => r.message.role === 'user')
-    expect(storedUsers).toHaveLength(1)
+    expect(loadedHistory.records.filter((r) => r.message.role === 'user')).toHaveLength(1)
     expect(JSON.stringify(loadedHistory.records)).not.toContain(reminder)
 
     // 4. All-terminal todo list was preserved (not expired on continuation).
@@ -124,21 +132,130 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
     expect(todos?.[0].status).toBe('completed')
 
     // 5. messageLog did not gain a synthetic user entry.
-    const log = (agent as any).messageLog as Array<{ type: string }>
+    const log = agent.getMessageLog()
     expect(log.filter((m) => m.type === 'user')).toHaveLength(0)
     expect(log.filter((m) => m.type === 'assistant')).toHaveLength(1)
   })
 
-  it('respects abortSignal during continueQuery', async () => {
-    const mockProvider: LLMProvider = {
-      name: 'mock',
-      async createMessage() {
-        throw new Error('unexpected non-streaming call')
-      },
-      createMessageStream() {
-        throw new Error('provider should not be called when already aborted')
-      },
+  it('keeps max_tokens text-truncation recovery ephemeral during continueQuery', async () => {
+    const store = new InMemorySessionStore()
+    await seedSession(store, 'sess-203-max-tokens')
+
+    let calls = 0
+    const capturedParams: CreateMessageParams[] = []
+    const mockProvider = makeMockProvider(async (params) => {
+      capturedParams.push(params)
+      calls += 1
+      if (calls === 1) {
+        return {
+          content: [{ type: 'text', text: 'cut off part' }],
+          stopReason: 'max_tokens',
+          usage: { input_tokens: 10, output_tokens: 20, totalInputTokens: 10 },
+        }
+      }
+      return {
+        content: [{ type: 'text', text: 'finished part' }],
+        stopReason: 'end_turn',
+        usage: { input_tokens: 15, output_tokens: 10, totalInputTokens: 15 },
+      }
+    })
+
+    const agent = new Agent({
+      model: 'test-model',
+      apiKey: 'unused-test-key',
+      store,
+      resume: 'sess-203-max-tokens',
+      cwd: '/tmp/agent-203-max-tokens',
+      settingSources: [],
+      mcpServers: {},
+    })
+    ;(agent as unknown as { provider: LLMProvider }).provider = mockProvider
+
+    const events: SDKMessage[] = []
+    for await (const ev of agent.continueQuery({ reminder: 'resume truncated' })) {
+      events.push(ev)
     }
+
+    expect(calls).toBe(2)
+    expect(events.some((e) => e.type === 'user')).toBe(false)
+    expect(events.find((e) => e.type === 'result')).toMatchObject({ type: 'result', subtype: 'success' })
+
+    // Second provider call receives the ephemeral recovery prompt transiently.
+    expect(JSON.stringify(capturedParams[1].messages)).toContain('Please continue from where you left off.')
+
+    // Neither engine history nor durable store records the synthetic recovery user message.
+    const history = await agent.getMessageHistory()
+    expect(history.filter((m) => m.role === 'user')).toHaveLength(1)
+    expect(JSON.stringify(history)).not.toContain('Please continue from where you left off.')
+
+    const loadedHistory = await store.loadHistory('sess-203-max-tokens', 'b1')
+    expect(loadedHistory.records.filter((r) => r.message.role === 'user')).toHaveLength(1)
+    expect(JSON.stringify(loadedHistory.records)).not.toContain('Please continue from where you left off.')
+  })
+
+  it('rejects continueQuery with SessionConflictError before calling provider when another writer advances revision', async () => {
+    const store = new InMemorySessionStore()
+    const coordinator = await seedSession(store, 'sess-203-conflict')
+
+    const providerCall = vi.fn(async (): Promise<CreateMessageResponse> => ({
+      content: [{ type: 'text', text: 'stale answer' }],
+      stopReason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 5, totalInputTokens: 10 },
+    }))
+    const mockProvider = makeMockProvider(providerCall)
+
+    const agentA = new Agent({
+      model: 'test-model',
+      apiKey: 'unused-test-key',
+      store,
+      resume: 'sess-203-conflict',
+      cwd: '/tmp/agent-203-conflict',
+      settingSources: [],
+      mcpServers: {},
+    })
+    ;(agentA as unknown as { provider: LLMProvider }).provider = mockProvider
+
+    // Load agentA at the initial revision.
+    await agentA.getMessageHistory()
+
+    // Writer B commits a newer user instruction advancing the store revision.
+    const current = await store.loadSession('sess-203-conflict')
+    await coordinator.execute('sess-203-conflict', {
+      kind: 'checkpoint',
+      expectedRevision: current!.revision,
+      changeSet: {
+        kind: 'checkpoint',
+        branchId: 'b1',
+        metadataPatch: {},
+        newRecords: [
+          {
+            recordId: 'r3',
+            actor: { kind: 'main' },
+            message: { id: 'u2', role: 'user', content: 'newer instruction from B' },
+          },
+        ],
+      },
+    })
+
+    const events: SDKMessage[] = []
+    await expect(async () => {
+      for await (const ev of agentA.continueQuery({ reminder: 'stale resume' })) {
+        events.push(ev)
+      }
+    }).rejects.toBeInstanceOf(SessionConflictError)
+
+    expect(providerCall).not.toHaveBeenCalled()
+    expect(events).toHaveLength(0)
+  })
+
+  it('respects pre-aborted overrides.abortSignal with zero provider calls', async () => {
+    const providerCall = vi.fn(async () => {
+      throw new Error('provider should not be called when already aborted')
+    })
+    const streamCall = vi.fn(() => {
+      throw new Error('stream provider should not be called when already aborted')
+    })
+    const mockProvider = makeMockProvider(providerCall, streamCall)
 
     const agent = new Agent({
       model: 'test-model',
@@ -147,7 +264,7 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
       settingSources: [],
       mcpServers: {},
     })
-    ;(agent as any).provider = mockProvider
+    ;(agent as unknown as { provider: LLMProvider }).provider = mockProvider
 
     const controller = new AbortController()
     controller.abort()
@@ -155,15 +272,83 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
     const events: SDKMessage[] = []
     for await (const ev of agent.continueQuery({
       reminder: 'resume',
-      overrides: { abortController: controller },
+      overrides: { abortSignal: controller.signal },
     })) {
       events.push(ev)
     }
 
+    expect(providerCall).not.toHaveBeenCalled()
+    expect(streamCall).not.toHaveBeenCalled()
     expect(events.some((e) => e.type === 'user')).toBe(false)
     const result = events.find((e) => e.type === 'result')
-    expect(result).toBeDefined()
-    expect((result as any).subtype).toBe('error_during_execution')
-    expect((result as any).is_error).toBe(true)
+    expect(result).toMatchObject({
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+    })
+  })
+
+  it('rejects continueQuery on same-revision fencing handover with zero provider/tool calls and zero success events', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-203-fencing-'))
+    try {
+      const authA = { ownerId: 'owner-A', epoch: 1 }
+      const authB = { ownerId: 'owner-B', epoch: 2 }
+      const storeA = new FileSessionStore({ dir, fencing: { initialAuth: authA } })
+      const coordA = new WriteCoordinator({
+        store: storeA,
+        fencing: { identity: authA },
+      })
+      await coordA.execute('sess-203-fence', {
+        kind: 'checkpoint',
+        expectedRevision: null,
+        changeSet: {
+          kind: 'checkpoint',
+          branchId: 'b1',
+          metadataPatch: {},
+          newRecords: [
+            {
+              recordId: 'r1',
+              actor: { kind: 'main' },
+              message: { id: 'u1', role: 'user', content: 'original task' },
+            },
+          ],
+        },
+      })
+
+      const providerCall = vi.fn(async (): Promise<CreateMessageResponse> => ({
+        content: [{ type: 'text', text: 'should never run' }],
+        stopReason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 5, totalInputTokens: 10 },
+      }))
+      const mockProvider = makeMockProvider(providerCall)
+
+      const agentA = new Agent({
+        model: 'test-model',
+        apiKey: 'unused-test-key',
+        store: storeA,
+        coordinator: coordA,
+        resume: 'sess-203-fence',
+        cwd: dir,
+        settingSources: [],
+        mcpServers: {},
+      })
+      ;(agentA as unknown as { provider: LLMProvider }).provider = mockProvider
+      await agentA.getMessageHistory()
+
+      // Hand authorization over from A to B while keeping revision unchanged at 1.
+      await storeA.refreshAuthorization(authB)
+
+      const events: SDKMessage[] = []
+      await expect(async () => {
+        for await (const ev of agentA.continueQuery({ reminder: 'stale owner resume' })) {
+          events.push(ev)
+        }
+      }).rejects.toBeInstanceOf(WriteNotAuthorizedError)
+
+      expect(providerCall).not.toHaveBeenCalled()
+      expect(events).toHaveLength(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
