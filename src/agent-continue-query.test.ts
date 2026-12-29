@@ -509,4 +509,65 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('removes external abortSignal listener when pre-dispatch validation fails', async () => {
+    const store = new InMemorySessionStore()
+    await seedSession(store, 'sess-203-listener-leak')
+
+    const providerCall = vi.fn(async (): Promise<CreateMessageResponse> => ({
+      content: [{ type: 'text', text: 'should never run' }],
+      stopReason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 5, totalInputTokens: 10 },
+    }))
+    const agent = new Agent({
+      model: 'test-model',
+      apiKey: 'unused-test-key',
+      store,
+      resume: 'sess-203-listener-leak',
+      cwd: '/tmp/agent-203-listener-leak',
+      settingSources: [],
+      mcpServers: {},
+    })
+    ;(agent as unknown as { provider: LLMProvider }).provider = makeMockProvider(providerCall)
+
+    // Advance revision externally so continueQuery fails before dispatch.
+    const coordinator = new WriteCoordinator({ store })
+    const current = await store.loadSession('sess-203-listener-leak')
+    await coordinator.execute('sess-203-listener-leak', {
+      kind: 'checkpoint',
+      expectedRevision: current!.revision,
+      changeSet: {
+        kind: 'checkpoint',
+        branchId: 'b1',
+        metadataPatch: {},
+        newRecords: [
+          {
+            recordId: 'r-next',
+            actor: { kind: 'main' },
+            message: { id: 'u-next', role: 'user', content: 'conflict' },
+          },
+        ],
+      },
+    })
+
+    const sharedController = new AbortController()
+    const rejectedSignalCtrl = new AbortController()
+    for (let i = 0; i < 3; i += 1) {
+      await expect(async () => {
+        for await (const _ev of agent.continueQuery({
+          overrides: {
+            abortController: sharedController,
+            abortSignal: rejectedSignalCtrl.signal,
+          },
+        })) {
+          // should reject before yielding
+        }
+      }).rejects.toBeInstanceOf(SessionConflictError)
+    }
+
+    // Aborting the rejected call's signal must NOT abort the shared controller.
+    rejectedSignalCtrl.abort()
+    expect(sharedController.signal.aborted).toBe(false)
+    expect(providerCall).not.toHaveBeenCalled()
+  })
 })

@@ -806,6 +806,7 @@ export class Agent {
       }
     }
 
+    try {
     // Build canUseTool based on permission mode
     const permMode = opts.permissionMode ?? 'bypassPermissions'
     const canUseTool: CanUseToolFn = opts.canUseTool ?? (async (_tool, _input) => {
@@ -1042,9 +1043,6 @@ export class Agent {
       inFlightError = e
       throw e
     } finally {
-      if (externalAbortSignal && onExternalAbort) {
-        externalAbortSignal.removeEventListener('abort', onExternalAbort)
-      }
       this.history = engine.getMessages()
       const engineState = engine.getState()
       this.lastInputTokens = engineState.lastInputTokens
@@ -1072,6 +1070,11 @@ export class Agent {
             throw saveErr
           }
         }
+      }
+    }
+    } finally {
+      if (externalAbortSignal && onExternalAbort) {
+        externalAbortSignal.removeEventListener('abort', onExternalAbort)
       }
     }
   }
