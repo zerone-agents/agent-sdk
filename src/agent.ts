@@ -793,12 +793,16 @@ export class Agent {
     this.validateAutoCompactionRetention(opts)
 
     // Create abort controller for this query
-    this.abortCtrl = opts.abortController || new AbortController()
-    if (opts.abortSignal) {
-      if (opts.abortSignal.aborted) {
-        this.abortCtrl.abort(opts.abortSignal.reason)
+    const currentAbortCtrl = opts.abortController || new AbortController()
+    this.abortCtrl = currentAbortCtrl
+    const externalAbortSignal = opts.abortSignal
+    let onExternalAbort: (() => void) | undefined
+    if (externalAbortSignal) {
+      if (externalAbortSignal.aborted) {
+        currentAbortCtrl.abort(externalAbortSignal.reason)
       } else {
-        opts.abortSignal.addEventListener('abort', () => this.abortCtrl?.abort(opts.abortSignal?.reason), { once: true })
+        onExternalAbort = () => currentAbortCtrl.abort(externalAbortSignal.reason)
+        externalAbortSignal.addEventListener('abort', onExternalAbort, { once: true })
       }
     }
 
@@ -1038,6 +1042,9 @@ export class Agent {
       inFlightError = e
       throw e
     } finally {
+      if (externalAbortSignal && onExternalAbort) {
+        externalAbortSignal.removeEventListener('abort', onExternalAbort)
+      }
       this.history = engine.getMessages()
       const engineState = engine.getState()
       this.lastInputTokens = engineState.lastInputTokens
@@ -1328,6 +1335,46 @@ export class Agent {
     }
   }
 
+  private async assertContinuationWritable(): Promise<void> {
+    if (!this.v4store) return
+    const assertStateMatches = async (): Promise<void> => {
+      const state = await this.v4store!.loadSession(this.sid)
+      if (!state) {
+        if (!this.v4Registered && this.v4Revision === 0) return
+        throw new SessionNotFoundError(this.sid)
+      }
+      if (state.revision !== this.v4Revision) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      if (
+        state.currentBranchId &&
+        !state.branches.some((b) => b.branchId === state.currentBranchId)
+      ) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      if (state.revision === 0 && state.branches.length > 0 && this.history.length === 0) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      if (
+        this.v4Ownership.rootSessionId &&
+        state.ownership.rootSessionId &&
+        state.ownership.rootSessionId !== this.v4Ownership.rootSessionId
+      ) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+    }
+
+    await assertStateMatches()
+    if (this.v4coordinator && this.cfg.persistSession !== false) {
+      await this.v4coordinator.execute(this.sid, {
+        kind: 'register',
+        ownership: this.v4Ownership,
+      })
+      this.v4Registered = true
+      await assertStateMatches()
+    }
+  }
+
   /**
    * Apply a confirmed operation receipt to local state. Only receipts carrying a
    * transcript revision may load/claim context version; a versionless register
@@ -1335,43 +1382,6 @@ export class Agent {
    * subsequent own checkpoint receipt (or the final store-revision equality
    * check) decides the transcript state.
    */
-  /**
-   * Pre-dispatch guard for continueQuery(): verifies durable session existence,
-   * revision equality, valid current branch, root ownership match, and active
-   * write-fencing authorization BEFORE issuing any provider or tool call.
-   */
-  private async assertContinuationWritable(): Promise<void> {
-    if (!this.v4store) return
-    const state = await this.v4store.loadSession(this.sid)
-    if (!state) {
-      if (!this.v4Registered && this.v4Revision === 0) return
-      throw new SessionNotFoundError(this.sid)
-    }
-    if (state.revision !== this.v4Revision) {
-      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
-    }
-    if (
-      state.currentBranchId &&
-      !state.branches.some((b) => b.branchId === state.currentBranchId)
-    ) {
-      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
-    }
-    if (
-      this.v4Ownership.rootSessionId &&
-      state.ownership.rootSessionId &&
-      state.ownership.rootSessionId !== this.v4Ownership.rootSessionId
-    ) {
-      throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
-    }
-    if (this.v4coordinator && this.cfg.persistSession !== false) {
-      await this.v4coordinator.execute(this.sid, {
-        kind: 'register',
-        ownership: this.v4Ownership,
-      })
-      this.v4Registered = true
-    }
-  }
-
   private async applyConfirmedReceipt(receipt: OperationReceipt): Promise<boolean> {
     if (receipt.revision !== undefined) {
       await this.loadVerifiedDurableContext(receipt.revision)

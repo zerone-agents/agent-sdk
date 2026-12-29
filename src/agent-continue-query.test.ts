@@ -351,4 +351,126 @@ describe('Agent.continueQuery / QueryEngine.continueQuery (issue #203)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('re-checks revision after register completes so concurrent write during register blocks provider dispatch', async () => {
+    const store = new InMemorySessionStore()
+    const coordinatorB = await seedSession(store, 'sess-203-register-race')
+
+    let releaseFirstPersist!: () => void
+    let firstPersistEntered!: () => void
+    const entered = new Promise<void>((resolve) => {
+      firstPersistEntered = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      releaseFirstPersist = resolve
+    })
+    let pausedOnce = false
+    const coordinatorA = new WriteCoordinator({
+      store,
+      journal: {
+        async persist() {
+          if (!pausedOnce) {
+            pausedOnce = true
+            firstPersistEntered()
+            await gate
+          }
+        },
+        async release() {},
+      },
+    })
+
+    const providerCall = vi.fn(async (): Promise<CreateMessageResponse> => ({
+      content: [{ type: 'text', text: 'stale answer' }],
+      stopReason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 5, totalInputTokens: 10 },
+    }))
+    const mockProvider = makeMockProvider(providerCall)
+
+    const agentA = new Agent({
+      model: 'test-model',
+      apiKey: 'unused-test-key',
+      store,
+      coordinator: coordinatorA,
+      resume: 'sess-203-register-race',
+      cwd: '/tmp/agent-203-register-race',
+      settingSources: [],
+      mcpServers: {},
+    })
+    ;(agentA as unknown as { provider: LLMProvider }).provider = mockProvider
+    await agentA.getMessageHistory()
+
+    const events: SDKMessage[] = []
+    const runPromise = (async () => {
+      for await (const ev of agentA.continueQuery({ reminder: 'race resume' })) {
+        events.push(ev)
+      }
+    })()
+
+    // Pause A inside register's journal.persist, let B advance revision, then release A.
+    await entered
+    const beforeB = await store.loadSession('sess-203-register-race')
+    await coordinatorB.execute('sess-203-register-race', {
+      kind: 'checkpoint',
+      expectedRevision: beforeB!.revision,
+      changeSet: {
+        kind: 'checkpoint',
+        branchId: 'b1',
+        metadataPatch: {},
+        newRecords: [
+          {
+            recordId: 'r3',
+            actor: { kind: 'main' },
+            message: { id: 'u2', role: 'user', content: 'newer instruction during register' },
+          },
+        ],
+      },
+    })
+    releaseFirstPersist()
+
+    await expect(runPromise).rejects.toBeInstanceOf(SessionConflictError)
+    expect(providerCall).not.toHaveBeenCalled()
+    expect(events).toHaveLength(0)
+  })
+
+  it('does not let a finished call abortSignal cancel a subsequent query on the same Agent', async () => {
+    let calls = 0
+    const mockProvider = makeMockProvider(async () => {
+      calls += 1
+      return {
+        content: [{ type: 'text', text: `reply-${calls}` }],
+        stopReason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 5, totalInputTokens: 10 },
+      }
+    })
+
+    const agent = new Agent({
+      model: 'test-model',
+      apiKey: 'unused-test-key',
+      cwd: '/tmp/agent-203-abort-isolation',
+      settingSources: [],
+      mcpServers: {},
+    })
+    ;(agent as unknown as { provider: LLMProvider }).provider = mockProvider
+
+    const ctrlA = new AbortController()
+    const ctrlB = new AbortController()
+
+    const eventsA: SDKMessage[] = []
+    for await (const ev of agent.continueQuery({ overrides: { abortSignal: ctrlA.signal } })) {
+      eventsA.push(ev)
+    }
+    expect(eventsA.find((e) => e.type === 'result')).toMatchObject({ type: 'result', subtype: 'success' })
+
+    const eventsB: SDKMessage[] = []
+    for await (const ev of agent.continueQuery({ overrides: { abortSignal: ctrlB.signal } })) {
+      if (ev.type === 'system' && ev.subtype === 'init') {
+        ctrlA.abort()
+      }
+      eventsB.push(ev)
+    }
+
+    expect(ctrlB.signal.aborted).toBe(false)
+    expect(calls).toBe(2)
+    expect(eventsB.find((e) => e.type === 'result')).toMatchObject({ type: 'result', subtype: 'success' })
+  })
 })
