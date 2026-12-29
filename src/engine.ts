@@ -339,8 +339,43 @@ export class QueryEngine {
     // Emit the user message id so callers (e.g. host applications) can target it for revert.
     yield { type: 'user', uuid: userMessageId, timestamp: userTimestamp } as SDKMessage
 
+    yield* this.runAgentLoop({ expireTodos: true, isContinuation: false })
+  }
+
+  /**
+   * Continue the current query without appending a synthetic user message,
+   * running UserPromptSubmit hooks, taking a new user-input snapshot, or
+   * expiring completed todos.
+   *
+   * Any optional `reminder` is appended ephemerally to the system prompt for
+   * this continuation's provider requests and never persisted to history.
+   */
+  async *continueQuery(
+    options?: { reminder?: string },
+  ): AsyncGenerator<SDKMessage> {
+    this.autoCompactSkipped = false
+
+    // Hook: SessionStart
+    await this.executeHooks('SessionStart')
+
+    yield* this.runAgentLoop({
+      expireTodos: false,
+      continuationReminder: options?.reminder,
+      isContinuation: true,
+    })
+  }
+
+  private async *runAgentLoop(options?: {
+    expireTodos?: boolean
+    continuationReminder?: string
+    isContinuation?: boolean
+  }): AsyncGenerator<SDKMessage> {
     // Build static prompt parts once per query; the date block is re-rendered per turn.
     const promptParts = await buildSystemPromptParts(this.config)
+    const reminder = options?.continuationReminder?.trim()
+    if (reminder) {
+      promptParts.afterDate += `\n\n${reminder}`
+    }
     let systemPrompt = renderSystemPrompt(promptParts)
 
     // Seed the FindTool registry's deferredTools (resolved may change between
@@ -373,10 +408,11 @@ export class QueryEngine {
     const MAX_OUTPUT_RECOVERY = 3
 
     // Expire an all-terminal TodoList left over from a PREVIOUS query. This runs
-    // once at the start of each new user query, NOT inside the per-turn loop, so
-    // a list the model marks completed mid-query survives for in-query visibility
-    // and is only cleared when the NEXT query begins. See issue #32.
-    if (this.store && this.config.sessionId) {
+    // once at the start of each new user query, NOT inside the per-turn loop or
+    // during internal continuation, so a list the model marks completed survives
+    // for in-query visibility and is only cleared when the NEXT user query begins.
+    // See issue #32 and #203.
+    if (options?.expireTodos !== false && this.store && this.config.sessionId) {
       let todos: TodoInfo[] | null = null
       try {
         todos = await this.store.loadTodos(this.config.sessionId)
@@ -394,6 +430,7 @@ export class QueryEngine {
     }
 
     let aborted = false
+    let pendingEphemeralContinuation: string | null = null
     while (turnsRemaining > 0) {
       if (this.config.abortSignal?.aborted) {
         aborted = true
@@ -500,6 +537,14 @@ export class QueryEngine {
           // load failure: skip injection this turn (never fabricates or clears)
           this.todoErr(err, 'load')
         }
+      }
+
+      if (pendingEphemeralContinuation) {
+        apiMessages = [
+          ...apiMessages,
+          { role: 'user', content: pendingEphemeralContinuation } as NormalizedMessageParam,
+        ]
+        pendingEphemeralContinuation = null
       }
 
       // Build per-turn tools: eager + activated deferred schemas.
@@ -746,12 +791,18 @@ export class QueryEngine {
             message: `Output truncated (max_tokens). Text response was cut off.`,
           } as any
           maxOutputRecoveryAttempts++
-          this.messages.push({
-            role: 'user',
-            id: crypto.randomUUID(),
-            timestamp: new Date().toISOString(),
-            content: 'Please continue from where you left off.',
-          })
+          if (options?.isContinuation) {
+            // Keep max_tokens text recovery ephemeral during continueQuery so
+            // durable history and messageLog never gain a fake user query (#203).
+            pendingEphemeralContinuation = 'Please continue from where you left off.'
+          } else {
+            this.messages.push({
+              role: 'user',
+              id: crypto.randomUUID(),
+              timestamp: new Date().toISOString(),
+              content: 'Please continue from where you left off.',
+            })
+          }
           continue
         }
       }

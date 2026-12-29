@@ -766,7 +766,24 @@ export class Agent {
     // public boundary owns its input integrity. Strings are immutable and
     // skip the copy.
     const input = typeof prompt === 'string' ? prompt : structuredClone(prompt)
+    yield* this.runQuery({ kind: 'user', input }, overrides)
+  }
 
+  /**
+   * Continue the existing conversation query without appending a fake user
+   * message to engine history, `messageLog`, or persisted checkpoints, and
+   * without emitting a `{ type: 'user' }` input receipt event.
+   */
+  async *continueQuery(
+    options?: { reminder?: string; overrides?: QueryOverrides },
+  ): AsyncGenerator<SDKMessage, void> {
+    yield* this.runQuery({ kind: 'continue', reminder: options?.reminder }, options?.overrides)
+  }
+
+  private async *runQuery(
+    mode: { kind: 'user'; input: AgentInput } | { kind: 'continue'; reminder?: string },
+    overrides?: QueryOverrides,
+  ): AsyncGenerator<SDKMessage, void> {
     await this.setupDone
 
     const opts = { ...this.cfg, ...omitUndefined(overrides) }
@@ -776,11 +793,20 @@ export class Agent {
     this.validateAutoCompactionRetention(opts)
 
     // Create abort controller for this query
-    this.abortCtrl = opts.abortController || new AbortController()
-    if (opts.abortSignal) {
-      opts.abortSignal.addEventListener('abort', () => this.abortCtrl?.abort(), { once: true })
+    const currentAbortCtrl = opts.abortController || new AbortController()
+    this.abortCtrl = currentAbortCtrl
+    const externalAbortSignal = opts.abortSignal
+    let onExternalAbort: (() => void) | undefined
+    if (externalAbortSignal) {
+      if (externalAbortSignal.aborted) {
+        currentAbortCtrl.abort(externalAbortSignal.reason)
+      } else {
+        onExternalAbort = () => currentAbortCtrl.abort(externalAbortSignal.reason)
+        externalAbortSignal.addEventListener('abort', onExternalAbort, { once: true })
+      }
     }
 
+    try {
     // Build canUseTool based on permission mode
     const permMode = opts.permissionMode ?? 'bypassPermissions'
     const canUseTool: CanUseToolFn = opts.canUseTool ?? (async (_tool, _input) => {
@@ -837,6 +863,13 @@ export class Agent {
     // pending durable history reload before issuing another model request.
     await this.syncSessionStateBeforeWrite()
 
+    // For continueQuery, there is no accepted `user` input checkpoint to act as
+    // a pre-dispatch CAS fence. Verify session existence, revision, branch, and
+    // ownership BEFORE invoking the engine/provider or executing any tool (#203).
+    if (mode.kind === 'continue') {
+      await this.assertContinuationWritable()
+    }
+
     // Sync from previous engine — external modifications (e.g. revert)
     // may have changed engine.messages without updating this.history
     if (this.currentEngine) {
@@ -890,14 +923,17 @@ export class Agent {
     let skipFinalPersistence = false
     let inFlightError: unknown
     try {
-      for await (const event of engine.submitMessage(input)) {
+      const eventStream = mode.kind === 'user'
+        ? engine.submitMessage(mode.input)
+        : engine.continueQuery({ reminder: mode.reminder })
+      for await (const event of eventStream) {
         // messageLog is a PROJECTION of engine events (issue #54): entries
         // reuse the engine history message's uuid and timestamp. A prompt
         // blocked by UserPromptSubmit hooks never gets a 'user' event, so
         // it enters neither history nor messageLog. Tool results, recovery
         // prompts, and subagent traffic never arrive as user/assistant
         // events here (executeTools only yields tool_result events).
-        if (event.type === 'user') {
+        if (mode.kind === 'user' && event.type === 'user') {
           // #158: the first 'user' event means UserPromptSubmit hooks passed
           // and the engine is live — self-register before any mid-query child
           // write. Blocked or immediately-aborted queries never reach this
@@ -942,7 +978,7 @@ export class Agent {
           }
           this.messageLog.push({
             type: 'user',
-            message: { role: 'user', content: input },
+            message: { role: 'user', content: mode.input },
             uuid: event.uuid,
             timestamp: event.timestamp,
           })
@@ -1034,6 +1070,11 @@ export class Agent {
             throw saveErr
           }
         }
+      }
+    }
+    } finally {
+      if (externalAbortSignal && onExternalAbort) {
+        externalAbortSignal.removeEventListener('abort', onExternalAbort)
       }
     }
   }
@@ -1294,6 +1335,45 @@ export class Agent {
     const hasUnsyncedRev0Branch = state.revision === 0 && state.branches.length > 0
     if (!reloaded && (forceDurableReload || this.historyResyncRequired || hasUnsyncedRev0Branch)) {
       await this.loadVerifiedDurableContext(state.revision)
+    }
+  }
+
+  private async assertContinuationWritable(): Promise<void> {
+    if (!this.v4store) return
+    const assertStateMatches = async (): Promise<void> => {
+      const state = await this.v4store!.loadSession(this.sid)
+      if (!state) {
+        throw new SessionNotFoundError(this.sid)
+      }
+      if (state.revision !== this.v4Revision) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      if (
+        state.currentBranchId &&
+        !state.branches.some((b) => b.branchId === state.currentBranchId)
+      ) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      if (this.history.length === 0) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+      if (
+        this.v4Ownership.rootSessionId &&
+        state.ownership.rootSessionId &&
+        state.ownership.rootSessionId !== this.v4Ownership.rootSessionId
+      ) {
+        throw new SessionConflictError(this.sid, this.v4Revision, state.revision)
+      }
+    }
+
+    await assertStateMatches()
+    if (this.v4coordinator && this.cfg.persistSession !== false) {
+      await this.v4coordinator.execute(this.sid, {
+        kind: 'register',
+        ownership: this.v4Ownership,
+      })
+      this.v4Registered = true
+      await assertStateMatches()
     }
   }
 
